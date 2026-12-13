@@ -1,0 +1,130 @@
+#version 450
+
+// Fused depth mix (Inkling 2 block attention residuals), a port of the CUDA kernel (#33060):
+//   states = [stack; rms_norm(cur)] (B + 1 rows of n), p = softmax(scale * (states . query)), dst = p . states
+// One workgroup per (query q, token t). dst is [Q, n, T]. The norm of cur is folded into its dot product and weight.
+// Reductions use subgroupAdd per subgroup, indexed by gl_SubgroupID, so they hold for any (even varying) subgroup size.
+
+#include "types.glsl"
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+#define BLOCK_SIZE 1024
+#define MAX_ROWS 16
+#define NACC (MAX_ROWS + 2)
+
+layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly  buffer S {float data_s[];};
+layout (binding = 1) readonly  buffer C {float data_c[];};
+layout (binding = 2) readonly  buffer Q {float data_q[];};
+layout (binding = 3) writeonly buffer D {float data_d[];};
+
+layout (push_constant) uniform parameter {
+    uint n;
+    uint B;
+    uint Q;
+    uint s_off;
+    uint s_s1;
+    uint s_s2;
+    uint c_off;
+    uint c_s2;
+    uint q_off;
+    uint q_s1;
+    uint d_off;
+    uint norm_cur;
+    float eps;
+    float scale;
+} p;
+
+#define MAX_SUBGROUPS (BLOCK_SIZE / 4)
+shared float red[NACC][MAX_SUBGROUPS];
+shared float tot[NACC];
+
+void main() {
+    const uint q   = gl_WorkGroupID.x;
+    const uint t   = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x;
+
+    const uint qb = p.q_off + q*p.q_s1;
+    const uint sb = p.s_off + t*p.s_s2;
+    const uint cb = p.c_off + t*p.c_s2;
+
+    // [0, B): stack rows . query, MAX_ROWS: cur . query, MAX_ROWS + 1: cur . cur
+    float acc[NACC];
+    [[unroll]] for (uint r = 0; r < NACC; ++r) {
+        acc[r] = 0.0f;
+    }
+
+    for (uint i = tid; i < p.n; i += BLOCK_SIZE) {
+        const float qi = data_q[qb + i];
+        [[unroll]] for (uint r = 0; r < MAX_ROWS; ++r) {
+            if (r < p.B) {
+                acc[r] += data_s[sb + r*p.s_s1 + i] * qi;
+            }
+        }
+        const float xi = data_c[cb + i];
+        acc[MAX_ROWS]     += xi * qi;
+        acc[MAX_ROWS + 1] += xi * xi;
+    }
+
+    // per subgroup, then over the subgroups: subgroup r (< NACC) sums row r
+    [[unroll]] for (uint r = 0; r < NACC; ++r) {
+        if (r < p.B || r >= MAX_ROWS) {
+            const float v = subgroupAdd(acc[r]);
+            if (subgroupElect()) {
+                red[r][gl_SubgroupID] = v;
+            }
+        }
+    }
+    barrier();
+    if (gl_SubgroupID < NACC && (gl_SubgroupID < p.B || gl_SubgroupID >= MAX_ROWS)) {
+        float v = 0.0f;
+        for (uint k = gl_SubgroupInvocationID; k < gl_NumSubgroups; k += gl_SubgroupSize) {
+            v += red[gl_SubgroupID][k];
+        }
+        v = subgroupAdd(v);
+        if (subgroupElect()) {
+            tot[gl_SubgroupID] = v;
+        }
+    }
+    barrier();
+
+    const float sc = p.norm_cur != 0 ? inversesqrt(tot[MAX_ROWS + 1] / float(p.n) + p.eps) : 1.0f;
+
+    float w[MAX_ROWS];
+    float l_cur = p.scale * (sc * tot[MAX_ROWS]);
+    float mx = l_cur;
+    [[unroll]] for (uint r = 0; r < MAX_ROWS; ++r) {
+        w[r] = 0.0f;
+        if (r < p.B) {
+            w[r] = p.scale * tot[r];
+            mx = max(mx, w[r]);
+        }
+    }
+    float p_cur = exp(l_cur - mx);
+    float sum = p_cur;
+    [[unroll]] for (uint r = 0; r < MAX_ROWS; ++r) {
+        if (r < p.B) {
+            w[r] = exp(w[r] - mx);
+            sum += w[r];
+        }
+    }
+    const float inv = 1.0f / sum;
+    [[unroll]] for (uint r = 0; r < MAX_ROWS; ++r) {
+        w[r] *= inv;
+    }
+    p_cur *= inv * sc;
+
+    for (uint i = tid; i < p.n; i += BLOCK_SIZE) {
+        float o = p_cur * data_c[cb + i];
+        [[unroll]] for (uint r = 0; r < MAX_ROWS; ++r) {
+            if (r < p.B) {
+                o += w[r] * data_s[sb + r*p.s_s1 + i];
+            }
+        }
+        data_d[p.d_off + (t*p.n + i)*p.Q + q] = o;
+    }
+}
