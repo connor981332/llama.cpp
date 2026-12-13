@@ -1,0 +1,48 @@
+#version 450
+
+// Fused relative-position bias of Inkling 2 (a port of the CUDA fusion, #33060):
+//   dst[j, c] = (PAD(w) . r)[j, c] - s[c] = (j < nrows_w ? w[:, j] . r[:, c] : 0) - s[c]
+// which is SUB(MUL_MAT(PAD(w, zero rows after), r), s). w is [K, nrows_w], r is [K, ncols], s has one value per column,
+// dst is [nrows, ncols], all contiguous. One thread per output element; the dot product is in k order.
+
+#include "types.glsl"
+
+#extension GL_EXT_control_flow_attributes : enable
+
+#define MAX_K 16
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly  buffer W {float data_w[];};
+layout (binding = 1) readonly  buffer R {float data_r[];};
+layout (binding = 2) readonly  buffer S {float data_s[];};
+layout (binding = 3) writeonly buffer D {float data_d[];};
+
+layout (push_constant) uniform parameter {
+    uint K;
+    uint nrows_w;
+    uint nrows;
+    uint ncols;
+    uint w_off;
+    uint r_off;
+    uint s_off;
+    uint d_off;
+} p;
+
+void main() {
+    const uint j = gl_GlobalInvocationID.x;
+    const uint c = gl_GlobalInvocationID.y + gl_GlobalInvocationID.z*gl_NumWorkGroups.y;
+    if (j >= p.nrows || c >= p.ncols) {
+        return;
+    }
+
+    float acc = 0.0f;
+    if (j < p.nrows_w) {
+        [[unroll]] for (uint k = 0; k < MAX_K; ++k) {
+            if (k < p.K) {
+                acc += data_w[p.w_off + j*p.K + k] * data_r[p.r_off + c*p.K + k];
+            }
+        }
+    }
+    data_d[p.d_off + c*p.nrows + j] = acc - data_s[p.s_off + c];
+}
