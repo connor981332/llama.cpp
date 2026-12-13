@@ -1,0 +1,86 @@
+#version 450
+
+// Fused loop controller of Inkling 2, second half (a port of the CUDA kernel, #33060):
+//   g = tanh(w_gain[i, :] . gate[:, t]), f = tanh(w_forget[i, :] . gate[:, t])
+//   dst[i, t] = (cur[i, t] - f*cur[i, t]) + g*msg[i, t]
+// Each workgroup takes ROWS output channels of one token, LANES threads per channel splitting the rank, so a channel's
+// weight rows are read contiguously. Shared-memory reductions only (no subgroup ops). dst may be cur: each thread
+// reads its element of cur before it writes the same element.
+
+#include "types.glsl"
+
+#extension GL_EXT_control_flow_attributes : enable
+
+#define LANES 16
+#define ROWS 16
+#define MAX_RANK 256
+
+layout(local_size_x = LANES, local_size_y = ROWS, local_size_z = 1) in;
+
+layout (binding = 0) readonly  buffer C  {float data_c[];};
+layout (binding = 1) readonly  buffer M  {float data_m[];};
+layout (binding = 2) readonly  buffer G  {float data_g[];};
+layout (binding = 3) readonly  buffer WG {float data_wg[];};
+layout (binding = 4) readonly  buffer WF {float data_wf[];};
+layout (binding = 5)           buffer D  {float data_d[];};
+
+layout (push_constant) uniform parameter {
+    uint n;
+    uint rank;
+    uint c_off;
+    uint c_s0;
+    uint c_s1;
+    uint m_off;
+    uint m_s0;
+    uint m_s1;
+    uint g_off;
+    uint g_s1;
+    uint wg_off;
+    uint wg_s1;
+    uint wf_off;
+    uint wf_s1;
+    uint d_off;
+    uint d_s1;
+} p;
+
+shared float s_gate[MAX_RANK];
+shared vec2 red[ROWS][LANES];
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row  = gl_LocalInvocationID.y;
+    const uint i    = gl_WorkGroupID.x*ROWS + row;
+    const uint t    = gl_WorkGroupID.y;
+    const uint tid  = row*LANES + lane;
+
+    for (uint k = tid; k < p.rank; k += LANES*ROWS) {
+        s_gate[k] = data_g[p.g_off + t*p.g_s1 + k];
+    }
+    barrier();
+
+    vec2 acc = vec2(0.0f);
+    if (i < p.n) {
+        const uint gb = p.wg_off + i*p.wg_s1;
+        const uint fb = p.wf_off + i*p.wf_s1;
+        for (uint k = lane; k < p.rank; k += LANES) {
+            const float x = s_gate[k];
+            acc += vec2(data_wg[gb + k]*x, data_wf[fb + k]*x);
+        }
+    }
+    red[row][lane] = acc;
+    barrier();
+    [[unroll]] for (uint s = LANES/2; s > 0; s >>= 1) {
+        if (lane < s) {
+            red[row][lane] += red[row][lane + s];
+        }
+        barrier();
+    }
+
+    if (lane == 0 && i < p.n) {
+        const vec2  v = red[row][0];
+        const float c = data_c[p.c_off + t*p.c_s1 + i*p.c_s0];
+        const float m = data_m[p.m_off + t*p.m_s1 + i*p.m_s0];
+        const float a = c - tanh(v.y)*c;
+        data_d[p.d_off + t*p.d_s1 + i] = a + tanh(v.x)*m;
+    }
+}
