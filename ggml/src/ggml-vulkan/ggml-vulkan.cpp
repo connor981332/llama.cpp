@@ -4716,6 +4716,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     ggml_vk_create_pipeline(device, device->pipeline_l2_norm_clip_f32, "l2_norm_clip_f32", l2_norm_clip_f32_len, l2_norm_clip_f32_data, "main", 3, sizeof(vk_op_l2_norm_clip_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_situ_f32, "situ_f32", situ_f32_len, situ_f32_data, "main", 3, sizeof(vk_op_situ_push_constants), {256, 1, 1}, {}, 1);
+    if (device->subgroup_arithmetic) {
+        // full subgroups of one size where the device lets us require it (ANV otherwise picks SIMD8/16/32 per shader)
+        const bool full_sg = device->subgroup_require_full_support && device->subgroup_size_control;
+        ggml_vk_create_pipeline(device, device->pipeline_depth_mix_f32, "depth_mix_f32", depth_mix_f32_len, depth_mix_f32_data, "main", 4, sizeof(vk_op_depth_mix_push_constants), {1, 1, 1}, {}, 1, false, full_sg, full_sg ? device->subgroup_size : 0);
+    }
     ggml_vk_create_pipeline(device, device->pipeline_snake_f32,  "snake_f32",  snake_f32_len,  snake_f32_data,  "main", 4, sizeof(vk_op_snake_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_snake_f16,  "snake_f16",  snake_f16_len,  snake_f16_data,  "main", 4, sizeof(vk_op_snake_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_snake_bf16, "snake_bf16", snake_bf16_len, snake_bf16_data, "main", 4, sizeof(vk_op_snake_push_constants), {512, 1, 1}, {}, 1);
@@ -15005,6 +15010,53 @@ void ggml_vk_situ_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& subc
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { g_buf, u_buf, d_buf }, pc, elements);
 }
 
+void ggml_vk_depth_mix_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * node     = cgraph->nodes[node_idx];
+    const bool          has_norm = node->op == GGML_OP_RMS_NORM;
+    const ggml_tensor * cc       = cgraph->nodes[node_idx + (has_norm ? 1 : 0)];
+    const bool          has_rep  = cgraph->nodes[node_idx + (has_norm ? 2 : 1)]->op == GGML_OP_REPEAT;
+    const ggml_tensor * mm1      = cgraph->nodes[node_idx + (has_norm ? 1 : 0) + (has_rep ? 2 : 1)];
+    const ggml_tensor * sm       = cgraph->nodes[node_idx + ctx->num_additional_fused_ops - 3];
+    ggml_tensor *       dst      = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
+
+    const ggml_tensor * stack = cc->src[0];
+    const ggml_tensor * cur   = has_norm ? node->src[0] : cc->src[1];
+    const ggml_tensor * query = has_rep ? mm1->src[1]->src[0] : mm1->src[1];
+
+    vk_pipeline pipeline = ctx->device->pipeline_depth_mix_f32;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    vk_subbuffer s_buf = ggml_vk_tensor_subbuffer(ctx, stack, true);
+    vk_subbuffer c_buf = ggml_vk_tensor_subbuffer(ctx, cur, true);
+    vk_subbuffer q_buf = ggml_vk_tensor_subbuffer(ctx, query, true);
+    vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
+
+    vk_op_depth_mix_push_constants pc{};
+    pc.n        = (uint32_t)cur->ne[0];
+    pc.B        = (uint32_t)stack->ne[1];
+    pc.Q        = (uint32_t)query->ne[1];
+    pc.s_off    = get_misalign_bytes(ctx, stack) / sizeof(float);
+    pc.s_s1     = (uint32_t)(stack->nb[1] / sizeof(float));
+    pc.s_s2     = (uint32_t)(stack->nb[2] / sizeof(float));
+    pc.c_off    = get_misalign_bytes(ctx, cur) / sizeof(float);
+    pc.c_s2     = (uint32_t)(cur->nb[2] / sizeof(float));
+    pc.q_off    = get_misalign_bytes(ctx, query) / sizeof(float);
+    pc.q_s1     = (uint32_t)(query->nb[1] / sizeof(float));
+    pc.d_off    = get_misalign_bytes(ctx, dst) / sizeof(float);
+    pc.norm_cur = has_norm ? 1 : 0;
+    pc.eps      = has_norm ? ggml_get_op_params_f32(node, 0) : 0.0f;
+    pc.scale    = ggml_get_op_params_f32(sm, 0);
+
+    const uint32_t T = (uint32_t)cur->ne[2];
+    // workgroup counts: one per (query, token)
+    std::array<uint32_t, 3> elements = { pc.Q, T, 1 };
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { s_buf, c_buf, q_buf, d_buf }, pc, elements);
+
+    if (has_norm) {
+        ggml_vk_rms_norm_finish(ctx, cur);
+    }
+}
+
 void ggml_vk_pool_1d(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
     uint32_t op = static_cast<uint32_t>(dst->op_params[0]);
     const int32_t k0 = dst->op_params[1];
@@ -15318,6 +15370,8 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
     }
 }
 
+static int ggml_vk_can_fuse_depth_mix(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int i);
+
 // Whether node overlaps in memory with any of unsynced_nodes (the nodes since the last barrier).
 bool ggml_vk_overlaps_unsynced(const ggml_tensor * node, const std::vector<const ggml_tensor *> & unsynced_nodes) {
     if (unsynced_nodes.size() == 0) {
@@ -15354,7 +15408,7 @@ bool ggml_vk_add_rms_partials(ggml_backend_vk_context * ctx, const ggml_cgraph *
     const ggml_tensor * rms = cgraph->nodes[next];
     // The partial sums must describe the single row stored by the ADD or its epilogue.
     if (rms->op != GGML_OP_RMS_NORM || rms->src[0] != cgraph->nodes[next - 1] || rms->type != GGML_TYPE_F32 ||
-        node->type != GGML_TYPE_F32 || ggml_nrows(rms) != 1 ||
+        node->type != GGML_TYPE_F32 || ggml_nrows(rms) != 1 || ggml_vk_can_fuse_depth_mix(ctx, cgraph, next) ||
         (epilogue && (!ggml_vk_codegen_is_chain(*epilogue) || ggml_nrows(node) != 1 || node->ne[0] != rms->ne[0]))) {
         return false;
     }
@@ -15551,7 +15605,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_CONCAT:
-        ggml_vk_concat(ctx, compute_ctx, src0, src1, node);
+        if (ctx->fused_depth_mix) {
+            ggml_vk_depth_mix_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
+        } else {
+            ggml_vk_concat(ctx, compute_ctx, src0, src1, node);
+        }
 
         break;
     case GGML_OP_UPSCALE:
@@ -15648,7 +15706,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_RMS_NORM:
-        ggml_vk_rms_norm(ctx, compute_ctx, cgraph, node_idx, (float *)node->op_params);
+        if (ctx->fused_depth_mix) {
+            ggml_vk_depth_mix_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
+        } else {
+            ggml_vk_rms_norm(ctx, compute_ctx, cgraph, node_idx, (float *)node->op_params);
+        }
         break;
     case GGML_OP_RMS_NORM_BACK:
         ggml_vk_rms_norm_back(ctx, compute_ctx, src0, src1, node);
@@ -17427,6 +17489,74 @@ static bool ggml_vk_can_fuse_situ(ggml_backend_vk_context * ctx, const struct gg
     return ggml_is_contiguous(n[9]);
 }
 
+// returns the number of fused nodes (0 if no match); port of the CUDA matcher (#33060)
+static int ggml_vk_can_fuse_depth_mix(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int i) {
+    if (!ctx->device->subgroup_arithmetic) {
+        return 0;
+    }
+    const ggml_tensor * node     = cgraph->nodes[i];
+    const bool          has_norm = node->op == GGML_OP_RMS_NORM;
+    if (!has_norm && node->op != GGML_OP_CONCAT) {
+        return 0;
+    }
+    const int j = i + (has_norm ? 1 : 0);
+    if (j + 1 >= cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * cc = cgraph->nodes[j];
+    if (cc->op != GGML_OP_CONCAT || ggml_get_op_params_i32(cc, 0) != 1 || (has_norm && cc->src[1] != node) ||
+        (!has_norm && cc->src[1]->op != GGML_OP_RMS_NORM)) {
+        return 0;
+    }
+    const bool has_rep = cgraph->nodes[j + 1]->op == GGML_OP_REPEAT;
+    const std::initializer_list<ggml_op> & ops = has_norm ? (has_rep ? depth_mix_norm_rep_pattern : depth_mix_norm_pattern)
+                                                          : (has_rep ? depth_mix_rep_pattern : depth_mix_pattern);
+    const int n = (int) ops.size();
+    if (i + n > cgraph->n_nodes) {
+        return 0;
+    }
+    for (int k = 0; k < n; ++k) {
+        if (cgraph->nodes[i + k]->op != ops.begin()[k]) {
+            return 0;
+        }
+    }
+    const ggml_tensor * rep = has_rep ? cgraph->nodes[j + 1] : nullptr;
+    const ggml_tensor * mm1 = cgraph->nodes[i + n - 5];
+    const ggml_tensor * sm  = cgraph->nodes[i + n - 4];
+    const ggml_tensor * tr  = cgraph->nodes[i + n - 3];
+    const ggml_tensor * ct  = cgraph->nodes[i + n - 2];
+    const ggml_tensor * mm2 = cgraph->nodes[i + n - 1];
+
+    const ggml_tensor * stack = cc->src[0];
+    const ggml_tensor * cur   = has_norm ? node->src[0] : cc->src[1];
+    const ggml_tensor * query = has_rep ? rep->src[0] : mm1->src[1];
+
+    if (mm1->src[0] != cc || mm1->src[1] != (has_rep ? rep : query) || sm->src[0] != mm1 || sm->src[1] || sm->src[2] ||
+        ggml_get_op_params_f32(sm, 1) != 0.0f || tr->src[0] != cc || ct->src[0] != tr || mm2->src[0] != sm || mm2->src[1] != ct) {
+        return 0;
+    }
+    const int64_t ne = cur->ne[0];
+    const int64_t T  = cur->ne[2];
+    const int64_t B  = stack->ne[1];
+    const int64_t Q  = query->ne[1];
+    for (const ggml_tensor * t : { stack, cur, query, cc, mm1, sm, mm2 }) {
+        if (t->type != GGML_TYPE_F32) {
+            return 0;
+        }
+    }
+    if (cur->nb[0] != sizeof(float) || cur->ne[1] != 1 || cur->ne[3] != 1 || !ggml_is_contiguous(stack) ||
+        stack->ne[0] != ne || stack->ne[2] != T || stack->ne[3] != 1 || B < 1 || B > 16 ||
+        !ggml_is_contiguous(query) || query->ne[0] != ne || query->ne[2] != 1 || query->ne[3] != 1 || (!has_rep && T != 1) ||
+        mm2->ne[0] != Q || mm2->ne[1] != ne || mm2->ne[2] != T || !ggml_is_contiguous(mm2) || T > 65535 || Q > 65535) {
+        return 0;
+    }
+    const int out = i + n - 1;
+    if (!ggml_can_fuse_subgraph(cgraph, i, n, ops.begin(), &out, 1)) {
+        return 0;
+    }
+    return n;
+}
+
 bool ggml_vk_can_fuse_snake(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
     GGML_UNUSED(ctx);
     if (!ggml_can_fuse(cgraph, node_idx, snake_pattern)) {
@@ -17790,6 +17920,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_hc_post_gate = false;
         ctx->fused_l2_norm_clip = false;
         ctx->fused_situ = false;
+        ctx->fused_depth_mix = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         const char *fusion_string {};
         ctx->epilogue = nullptr;
@@ -17836,6 +17967,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 fusion_string = "MUL_MAT_ID_MUL";
                 op_srcs_fused_elementwise[0] = false;
                 op_srcs_fused_elementwise[1] = true;
+            } else if (int n_dm = ggml_vk_can_fuse_depth_mix(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = n_dm - 1;
+                ctx->fused_depth_mix = true;
+                fusion_string = "DEPTH_MIX";
+                // dst must not overlap any input
+                std::fill_n(op_srcs_fused_elementwise, n_dm, false);
             } else if (ggml_can_fuse_subgraph(cgraph, i, rms_norm_mul_rope_view_set_rows_pattern, { i + 4 }) &&
                        ggml_check_edges(cgraph, i, rms_norm_mul_rope_view_set_rows_edges) &&
                        // A second use would read an RMS_NORM or MUL result that the fused shader never stores.
@@ -18063,6 +18200,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_hc_post_gate = false;
                 ctx->fused_l2_norm_clip = false;
                 ctx->fused_situ = false;
+                ctx->fused_depth_mix = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 fusion_string = nullptr;
             }
@@ -18249,11 +18387,16 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             return false;
         };
 
-        // the situ chain has independent halves and a view inside, protect all of its nodes from both passes below
-        auto const &in_situ_pattern = [&](int n) -> bool {
-            for (int o = 0; o < (int) situ_pattern.size(); ++o) {
-                if (n - o >= 0 && match_pattern(situ_pattern, n - o)) {
-                    return true;
+        // fused chains with independent branches or views inside (situ, depth mix): protect all of their nodes from both passes below
+        auto const &in_protected_pattern = [&](int n) -> bool {
+            // the depth mix has parallel branches (MUL_MAT and TRANSPOSE -> CONT) and a view
+            const ggml_op op = graph->nodes[n]->op;
+            for (const auto * pat : { &situ_pattern, &depth_mix_norm_rep_pattern, &depth_mix_norm_pattern, &depth_mix_rep_pattern, &depth_mix_pattern }) {
+                for (int o = 0; o < (int) pat->size(); ++o) {
+                    // cheap check first: node n must be op o of the pattern
+                    if (pat->begin()[o] == op && n - o >= 0 && match_pattern(*pat, n - o)) {
+                        return true;
+                    }
                 }
             }
             return false;
@@ -18330,6 +18473,10 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             continue;
         }
         if (keep_pattern(situ_pattern)) {
+            continue;
+        }
+        if (keep_pattern(depth_mix_norm_rep_pattern) || keep_pattern(depth_mix_norm_pattern) ||
+            keep_pattern(depth_mix_rep_pattern) || keep_pattern(depth_mix_pattern)) {
             continue;
         }
         if (keep_pattern(topk_qsa_pattern)) {
@@ -18413,7 +18560,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(snake_pattern, j) ||
                 match_pattern(l2_norm_clip_mul_pattern, j) ||
                 match_pattern(l2_norm_clip_pattern, j) ||
-                in_situ_pattern(j) ||
+                in_protected_pattern(j) ||
                 in_qsa_pattern(j) ||
                 match_pattern(rms_norm_mul_add_mul_pattern, j) ||
                 match_pattern(rms_norm_mul_add_pattern, j) ||
@@ -18582,7 +18729,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 if (!is_empty(graph->nodes[j])) {
                     continue;
                 }
-                if (in_situ_pattern(j)) {
+                if (in_protected_pattern(j)) {
                     continue;
                 }
                 bool ok = true;
