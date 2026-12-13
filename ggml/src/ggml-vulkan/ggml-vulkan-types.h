@@ -800,6 +800,7 @@ struct vk_device_struct {
     bool shader_clock;
 
     bool add_rms_fusion;
+    bool add_rms_fusion_full_sg;
     uint32_t partials_binding_alignment;
     uint32_t max_nodes_per_submit;
 
