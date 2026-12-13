@@ -632,6 +632,9 @@ static constexpr std::initializer_list<ggml_op> loop_ctrl_both_pattern     { GGM
                                                                              GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB,
                                                                              GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
 
+// relative-position bias (Inkling 2): PAD (zero rows after w) -> MUL_MAT(pad, r) -> SUB(one value per column)
+static constexpr std::initializer_list<ggml_op> rel_bias_pattern           { GGML_OP_PAD, GGML_OP_MUL_MAT, GGML_OP_SUB };
+
 static constexpr std::initializer_list<ggml_op> topk_qsa_pattern { GGML_OP_GET_ROWS, GGML_OP_PERMUTE,
                                                                    GGML_OP_CONT,     GGML_OP_CPY,
                                                                    GGML_OP_RESHAPE,  GGML_OP_ADD,
@@ -1104,6 +1107,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_short_conv_f32;
     vk_pipeline pipeline_loop_ctrl_down_f32;
     vk_pipeline pipeline_loop_ctrl_up_f32;
+    vk_pipeline pipeline_rel_bias_f32;
     vk_pipeline pipeline_snake_f16;
     vk_pipeline pipeline_snake_bf16;
     vk_pipeline pipeline_pool1d_f32;
@@ -1482,6 +1486,7 @@ struct ggml_backend_vk_context {
     bool fused_situ {};
     bool fused_depth_mix {};
     bool fused_short_conv {};
+    bool fused_rel_bias {};
     int  fused_loop_ctrl_pre {-1};  // -1: not fused, else the number of copy nodes before the CONCAT (0, 3 or 7)
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 

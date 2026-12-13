@@ -824,6 +824,11 @@ struct vk_op_loop_ctrl_up_push_constants {
     uint32_t d_off, d_s1;
 };
 
+struct vk_op_rel_bias_push_constants {
+    uint32_t K, nrows_w, nrows, ncols;
+    uint32_t w_off, r_off, s_off, d_off;
+};
+
 struct vk_op_pool1d_push_constants {
     uint32_t IL;
     uint32_t OL;
