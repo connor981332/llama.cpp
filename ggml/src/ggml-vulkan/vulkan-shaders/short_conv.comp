@@ -1,0 +1,87 @@
+#version 450
+
+// Fused causal short conv (Inkling 2), the case without rollback slots and without input-dependent taps
+// (a subset of the CUDA fusion, #33060):
+//   x = [past (K-1 columns); cur^T (Ts columns)] per channel and sequence
+//   y[t] = sum_j w[j, c] * x[t + j]
+//   dst[c, t] = scale * (cur[c, t] + y[t]) + bias (+ res[c, t])
+//   the last K-1 columns of x are stored to the conv state (cell) of each sequence
+// One thread per (channel, token, sequence). The host only fuses in place (cur == dst, past == cell) when Ts == 1,
+// where each thread reads all of its inputs before it writes.
+
+#include "types.glsl"
+
+#extension GL_EXT_control_flow_attributes : enable
+
+#define MAX_K 8
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly  buffer P {float data_p[];};
+layout (binding = 1) readonly  buffer X {float data_x[];};
+layout (binding = 2) readonly  buffer W {float data_w[];};
+layout (binding = 3) readonly  buffer R {float data_r[];};
+layout (binding = 4)           buffer D {float data_d[];};
+layout (binding = 5)           buffer St {float data_st[];};
+
+layout (push_constant) uniform parameter {
+    uint C;
+    uint K;
+    uint Ts;
+    uint S;
+    uint p_off;
+    uint p_s1;
+    uint p_s2;
+    uint x_off;
+    uint w_off;
+    uint r_off;
+    uint has_res;
+    uint d_off;
+    uint st_off;
+    uint st_s;
+    float scale;
+    float bias;
+} p;
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    const uint t = gl_GlobalInvocationID.y;
+    const uint s = gl_GlobalInvocationID.z;
+    if (c >= p.C || t >= p.Ts || s >= p.S) return;
+
+    const uint K1 = p.K - 1;
+
+    // the window x[t .. t + K - 1] of this channel
+    float win[MAX_K];
+    [[unroll]] for (uint j = 0; j < MAX_K; ++j) {
+        win[j] = 0.0f;
+        if (j < p.K) {
+            const uint col = t + j;
+            win[j] = col < K1 ? data_p[p.p_off + s*p.p_s2 + c*p.p_s1 + col]
+                              : data_x[p.x_off + (s*p.Ts + col - K1)*p.C + c];
+        }
+    }
+
+    float y = 0.0f;
+    [[unroll]] for (uint j = 0; j < MAX_K; ++j) {
+        if (j < p.K) {
+            y += data_w[p.w_off + c*p.K + j] * win[j];
+        }
+    }
+
+    const uint o = (s*p.Ts + t)*p.C + c;
+    float v = p.scale * (win[K1] + y) + p.bias;
+    if (p.has_res != 0) {
+        v += data_r[p.r_off + o];
+    }
+    data_d[p.d_off + o] = v;
+
+    // the last token's window ends at the last column: its last K - 1 values are the new state
+    if (t == p.Ts - 1) {
+        [[unroll]] for (uint j = 1; j < MAX_K; ++j) {
+            if (j < p.K) {
+                data_st[p.st_off + s*p.st_s + c*K1 + (j - 1)] = win[j];
+            }
+        }
+    }
+}
