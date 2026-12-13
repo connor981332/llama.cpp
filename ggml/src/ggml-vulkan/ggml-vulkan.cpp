@@ -4721,6 +4721,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const bool full_sg = device->subgroup_require_full_support && device->subgroup_size_control;
         ggml_vk_create_pipeline(device, device->pipeline_depth_mix_f32, "depth_mix_f32", depth_mix_f32_len, depth_mix_f32_data, "main", 4, sizeof(vk_op_depth_mix_push_constants), {1, 1, 1}, {}, 1, false, full_sg, full_sg ? device->subgroup_size : 0);
     }
+    ggml_vk_create_pipeline(device, device->pipeline_rel_bias_f32, "rel_bias_f32", rel_bias_f32_len, rel_bias_f32_data, "main", 4, sizeof(vk_op_rel_bias_push_constants), {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_loop_ctrl_down_f32, "loop_ctrl_down_f32", loop_ctrl_down_f32_len, loop_ctrl_down_f32_data, "main", 4, sizeof(vk_op_loop_ctrl_down_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_loop_ctrl_up_f32, "loop_ctrl_up_f32", loop_ctrl_up_f32_len, loop_ctrl_up_f32_data, "main", 6, sizeof(vk_op_loop_ctrl_up_push_constants), {16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_short_conv_f32, "short_conv_f32", short_conv_f32_len, short_conv_f32_data, "main", 6, sizeof(vk_op_short_conv_push_constants), {256, 1, 1}, {}, 1);
@@ -15147,6 +15148,33 @@ void ggml_vk_short_conv_dispatch_fused(ggml_backend_vk_context * ctx, vk_context
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { p_buf, x_buf, w_buf, r_buf, d_buf, st_buf }, pc, elements);
 }
 
+void ggml_vk_rel_bias_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * pad = cgraph->nodes[node_idx];
+    const ggml_tensor * mm  = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * dst = cgraph->nodes[node_idx + 2];
+    const ggml_tensor * w   = pad->src[0];
+    const ggml_tensor * r   = mm->src[1];
+    const ggml_tensor * s   = dst->src[1];
+
+    vk_pipeline pipeline = ctx->device->pipeline_rel_bias_f32;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    vk_op_rel_bias_push_constants pc{};
+    pc.K       = (uint32_t)w->ne[0];
+    pc.nrows_w = (uint32_t)w->ne[1];
+    pc.nrows   = (uint32_t)dst->ne[0];
+    pc.ncols   = (uint32_t)ggml_nrows(dst);
+    pc.w_off   = get_misalign_bytes(ctx, w) / sizeof(float);
+    pc.r_off   = get_misalign_bytes(ctx, r) / sizeof(float);
+    pc.s_off   = get_misalign_bytes(ctx, s) / sizeof(float);
+    pc.d_off   = get_misalign_bytes(ctx, dst) / sizeof(float);
+
+    std::array<uint32_t, 3> elements = { pc.nrows, pc.ncols, 1 };
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        { ggml_vk_tensor_subbuffer(ctx, w, true), ggml_vk_tensor_subbuffer(ctx, r, true), ggml_vk_tensor_subbuffer(ctx, s, true),
+          ggml_vk_tensor_subbuffer(ctx, dst, true) }, pc, elements);
+}
+
 // the strides in elements between the channels and the tokens of x, which is [n, T] or [1, n, T]
 static void ggml_vk_loop_ctrl_strides(const ggml_tensor * x, const int64_t n, const int64_t T, uint32_t & s0, uint32_t & s1) {
     const int d = x->ne[0] == n && x->ne[1] == T ? 0 : 1;
@@ -15848,6 +15876,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_PAD:
+        if (ctx->fused_rel_bias) {
+            ggml_vk_rel_bias_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
+            break;
+        }
         ggml_vk_pad(ctx, compute_ctx, src0, node);
 
         break;
@@ -17834,6 +17866,62 @@ static int ggml_vk_can_fuse_short_conv(ggml_backend_vk_context * ctx, const stru
     return n_nodes;
 }
 
+#define GGML_VK_REL_BIAS_MAX_K 16
+#define GGML_VK_REL_BIAS_MAX_COLS 256
+
+// relative-position bias, a port of the CUDA matcher (#33060): PAD (zero rows after w) -> MUL_MAT(pad, r) -> SUB(one value per column)
+static bool ggml_vk_can_fuse_rel_bias(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int i) {
+    GGML_UNUSED(ctx);
+    if (i + 3 > cgraph->n_nodes) {
+        return false;
+    }
+    const int     idxs[] = { i, i + 1, i + 2 };
+    const ggml_op ops[]  = { GGML_OP_PAD, GGML_OP_MUL_MAT, GGML_OP_SUB };
+    for (int k = 0; k < 3; ++k) {
+        if (cgraph->nodes[i + k]->op != ops[k]) {
+            return false;
+        }
+    }
+    const int out = i + 2;
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 3, ops, &out, 1)) {
+        return false;
+    }
+    const ggml_tensor * pad = cgraph->nodes[i];
+    const ggml_tensor * mm  = cgraph->nodes[i + 1];
+    const ggml_tensor * dst = cgraph->nodes[i + 2];
+    const ggml_tensor * w   = pad->src[0];
+    const ggml_tensor * r   = mm->src[1];
+    const ggml_tensor * s   = dst->src[1];
+
+    // only zero rows after w (rp1 >= 0, every other value 0); op params: lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3, circular
+    for (int p = 0; p < 9; ++p) {
+        const int32_t v = ggml_get_op_params_i32(pad, p);
+        if (p == 3 ? v < 0 : v != 0) {
+            return false;
+        }
+    }
+    // the kernel never writes the PAD or MUL_MAT results
+    if (mm->src[0] != pad || dst->src[0] != mm || r == pad || s == pad || s == mm || mm->src[2] != nullptr ||
+        ggml_get_src_scale(mm, 0) || ggml_get_src_scale(mm, 1) || ggml_is_empty(dst)) {
+        return false;
+    }
+    if (w->type != GGML_TYPE_F32 || r->type != GGML_TYPE_F32 || s->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(w) || !ggml_is_contiguous(r) || !ggml_is_contiguous(s) || !ggml_is_contiguous(dst) ||
+        w->ne[2] != 1 || w->ne[3] != 1 || w->ne[0] > GGML_VK_REL_BIAS_MAX_K || r->ne[0] != w->ne[0] ||
+        ggml_nrows(r) != ggml_nrows(dst) || dst->ne[0] != pad->ne[1] ||
+        s->ne[0] != 1 || s->ne[1] != dst->ne[1] || s->ne[2] != dst->ne[2] || s->ne[3] != dst->ne[3]) {
+        return false;
+    }
+    // small batches only: for prompts the unfused MUL_MAT is faster (pp512 -0.7% fused)
+    if (dst->ne[0] > 65535*256 || ggml_nrows(dst) > GGML_VK_REL_BIAS_MAX_COLS) {
+        return false;
+    }
+    if (ggml_vk_tensors_overlap(w, dst, false) || ggml_vk_tensors_overlap(r, dst, false) || ggml_vk_tensors_overlap(s, dst, false)) {
+        return false;
+    }
+    return true;
+}
+
 #define GGML_VK_LOOP_CTRL_MAX_TOKENS 8
 
 // loop controller, a port of the CUDA matcher (#33060). Returns the number of fused nodes (0 if no match) and the
@@ -18337,6 +18425,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_depth_mix = false;
         ctx->fused_short_conv = false;
         ctx->fused_loop_ctrl_pre = -1;
+        ctx->fused_rel_bias = false;
         int lc_pre = 0;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         const char *fusion_string {};
@@ -18384,6 +18473,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 fusion_string = "MUL_MAT_ID_MUL";
                 op_srcs_fused_elementwise[0] = false;
                 op_srcs_fused_elementwise[1] = true;
+            } else if (ggml_vk_can_fuse_rel_bias(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 2;
+                ctx->fused_rel_bias = true;
+                fusion_string = "REL_BIAS";
+                // the matcher checked the memory ranges
+                std::fill_n(op_srcs_fused_elementwise, 3, true);
             } else if (int n_lc = ggml_vk_can_fuse_loop_ctrl(ctx, cgraph, i, lc_pre)) {
                 ctx->fused_loop_ctrl_pre = lc_pre;
                 ctx->num_additional_fused_ops = n_lc - 1;
@@ -18636,6 +18731,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_depth_mix = false;
                 ctx->fused_short_conv = false;
                 ctx->fused_loop_ctrl_pre = -1;
+                ctx->fused_rel_bias = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 fusion_string = nullptr;
             }
@@ -18836,6 +18932,15 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     }
                 }
             }
+            // the rel bias, for small batches like its matcher
+            if (n - 2 >= 0) {
+                for (int o = 0; o < 3; ++o) {
+                    if (rel_bias_pattern.begin()[o] == op && match_pattern(rel_bias_pattern, n - o) &&
+                        ggml_nrows(graph->nodes[n - o + 2]) <= GGML_VK_REL_BIAS_MAX_COLS) {
+                        return true;
+                    }
+                }
+            }
             return false;
         };
 
@@ -18916,6 +19021,10 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             continue;
         }
         if (keep_pattern(loop_ctrl_both_pattern) || keep_pattern(loop_ctrl_msg_pattern) || keep_pattern(loop_ctrl_pattern)) {
+            continue;
+        }
+        if (first_unused + 2 < graph->n_nodes &&
+            ggml_nrows(graph->nodes[first_unused + 2]) <= GGML_VK_REL_BIAS_MAX_COLS && keep_pattern(rel_bias_pattern)) {
             continue;
         }
         if (keep_pattern(depth_mix_norm_rep_pattern) || keep_pattern(depth_mix_norm_pattern) ||
