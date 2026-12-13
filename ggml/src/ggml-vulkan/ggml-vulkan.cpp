@@ -9449,12 +9449,18 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
 
     uint32_t fusion_flags = 0;
 
+    vk_subbuffer d_F1 = d_D;
     if (ctx->num_additional_fused_ops > 0) {
         const ggml_tensor * bias = cgraph->nodes[node_idx + 1]->src[1];
 
         d_F0 = ggml_vk_tensor_subbuffer(ctx, bias);
 
-        if (cgraph->nodes[node_idx + 1]->op == GGML_OP_MUL) {
+        if (cgraph->nodes[node_idx + 1]->op == GGML_OP_MUL && ggml_vk_mat_vec_folds_weight_scale(dst->src[3])) {
+            // the weight scale takes the F0 slot below, so the router weights go to F1 (applied after it)
+            GGML_ASSERT(ctx->num_additional_fused_ops == 1);
+            d_F1 = ggml_vk_tensor_subbuffer(ctx, bias);
+            fusion_flags |= MAT_VEC_FUSION_FLAGS_SCALE1;
+        } else if (cgraph->nodes[node_idx + 1]->op == GGML_OP_MUL) {
             fusion_flags |= MAT_VEC_FUSION_FLAGS_SCALE0;
         } else {
             GGML_ASSERT(cgraph->nodes[node_idx + 1]->op == GGML_OP_ADD_ID);
@@ -9462,7 +9468,6 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         }
     }
 
-    vk_subbuffer d_F1 = d_D;
     if (ctx->num_additional_fused_ops > 1) {
         const ggml_tensor * scale = cgraph->nodes[node_idx + 2]->src[1];
 
@@ -16383,8 +16388,12 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
     }
 
     const ggml_tensor * base = cgraph->nodes[node_idx];
+    // a weight scale (src[3]) the mat-vec shader folds in takes its F0 slot; MUL_MAT_ID -> MUL then uses the F1 slot
+    const bool mmid_folded_scale_mul = base->op == GGML_OP_MUL_MAT_ID && base->src[3] != nullptr &&
+                                       ops.size() == 2 && ops.begin()[1] == GGML_OP_MUL &&
+                                       ggml_vk_use_mul_mat_vec_id(base) && ggml_vk_mat_vec_folds_weight_scale(base->src[3]);
     if ((base->op == GGML_OP_MUL_MAT && base->src[2] != nullptr) ||
-        (base->op == GGML_OP_MUL_MAT_ID && base->src[3] != nullptr)) {
+        (base->op == GGML_OP_MUL_MAT_ID && base->src[3] != nullptr && !mmid_folded_scale_mul)) {
         return false;
     }
 
