@@ -8132,6 +8132,13 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     const ggml_type y_kernel_type = widen_bf16 ? GGML_TYPE_F32 : src1->type;
     const bool f16_f32_kernel = y_kernel_type == GGML_TYPE_F32;
     bool quantize_y = ctx->device->integer_dot_signed && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && (swap_inputs || ggml_vk_src1_prec_allows_q8(dst)) && ggml_vk_should_use_mmvq(ctx->device, ne01, ne11, ne10, src0->type);
+    // Alchemist: for a one-token q8_0 mat-vec with few rows, the dequant shader with four-subgroup workgroups is faster
+    // than MMVQ, which runs one subgroup per workgroup on Intel (m = 260, k = 8192: 26.4 vs 10.9 us; m = 1024,
+    // k = 2304: 9.8 vs 7.7). K-quants at these shapes stay faster with MMVQ.
+    if (quantize_y && ggml_vk_intel_alchemist(ctx->device) && src0->type == GGML_TYPE_Q8_0 && ne11 == 1 && ne12 * ne13 == 1 &&
+        ne01 <= 1024) {
+        quantize_y = false;
+    }
 
     vk_pipeline to_fp16_vk_0 = nullptr;
     vk_pipeline to_fp16_vk_1 = nullptr;
