@@ -4715,6 +4715,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_out_prod_f32, "out_prod_f32", out_prod_f32_len, out_prod_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {256, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_l2_norm_clip_f32, "l2_norm_clip_f32", l2_norm_clip_f32_len, l2_norm_clip_f32_data, "main", 3, sizeof(vk_op_l2_norm_clip_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_situ_f32, "situ_f32", situ_f32_len, situ_f32_data, "main", 3, sizeof(vk_op_situ_push_constants), {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_snake_f32,  "snake_f32",  snake_f32_len,  snake_f32_data,  "main", 4, sizeof(vk_op_snake_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_snake_f16,  "snake_f16",  snake_f16_len,  snake_f16_data,  "main", 4, sizeof(vk_op_snake_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_snake_bf16, "snake_bf16", snake_bf16_len, snake_bf16_data, "main", 4, sizeof(vk_op_snake_push_constants), {512, 1, 1}, {}, 1);
@@ -14971,6 +14972,39 @@ void ggml_vk_l2_norm_clip_dispatch_fused(ggml_backend_vk_context * ctx, vk_conte
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a_buf, b_buf, d_buf }, pc, elements);
 }
 
+void ggml_vk_situ_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx) {
+    ggml_tensor * const * n = cgraph->nodes + node_idx;
+    const ggml_tensor * g = n[0]->src[0];
+    const ggml_tensor * u = n[6]->src[0];
+    ggml_tensor *       d = n[9];
+
+    vk_pipeline pipeline = ctx->device->pipeline_situ_f32;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    vk_subbuffer g_buf = ggml_vk_tensor_subbuffer(ctx, g, true);
+    vk_subbuffer u_buf = ggml_vk_tensor_subbuffer(ctx, u, true);
+    vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, d, true);
+
+    vk_op_situ_push_constants pc{};
+    pc.ne0 = (uint32_t)d->ne[0];
+    pc.ne1 = (uint32_t)d->ne[1];
+    pc.ne2 = (uint32_t)d->ne[2];
+    pc.g_off = get_misalign_bytes(ctx, g) / sizeof(float);
+    pc.g_s1  = (uint32_t)(g->nb[1] / sizeof(float));
+    pc.g_s2  = (uint32_t)(g->nb[2] / sizeof(float));
+    pc.u_off = get_misalign_bytes(ctx, u) / sizeof(float);
+    pc.u_s1  = (uint32_t)(u->nb[1] / sizeof(float));
+    pc.u_s2  = (uint32_t)(u->nb[2] / sizeof(float));
+    pc.d_off = get_misalign_bytes(ctx, d) / sizeof(float);
+    memcpy(&pc.s1, n[0]->op_params, sizeof(float));
+    memcpy(&pc.s2, n[2]->op_params, sizeof(float));
+    memcpy(&pc.s3, n[6]->op_params, sizeof(float));
+    memcpy(&pc.s4, n[8]->op_params, sizeof(float));
+
+    std::array<uint32_t, 3> elements = { pc.ne0, pc.ne1, pc.ne2 };
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { g_buf, u_buf, d_buf }, pc, elements);
+}
+
 void ggml_vk_pool_1d(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
     uint32_t op = static_cast<uint32_t>(dst->op_params[0]);
     const int32_t k0 = dst->op_params[1];
@@ -15537,7 +15571,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_SCALE:
-        if (ctx->fused_hc_post_gate) {
+        if (ctx->fused_situ) {
+            ggml_vk_situ_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
+        } else if (ctx->fused_hc_post_gate) {
             ggml_tensor * hc_post = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
             ggml_vk_dsv4_hc_post(ctx, compute_ctx, hc_post->src[0], hc_post->src[1], hc_post->src[2], hc_post->src[3], hc_post, node);
         } else {
@@ -17340,6 +17376,57 @@ static bool ggml_vk_can_fuse_l2_norm_clip(ggml_backend_vk_context * ctx, const s
     return true;
 }
 
+static bool ggml_vk_can_fuse_situ(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    GGML_UNUSED(ctx);
+    const int n_ops = (int) situ_pattern.size();
+    if (node_idx + n_ops > cgraph->n_nodes) {
+        return false;
+    }
+    ggml_tensor * const * n = cgraph->nodes + node_idx;
+    for (int k = 0; k < n_ops; ++k) {
+        if (n[k]->op != situ_pattern.begin()[k] || (n[k]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            return false;
+        }
+        if (n[k]->type != GGML_TYPE_F32 || !ggml_are_same_shape(n[k], n[9])) {
+            return false;
+        }
+    }
+    if (ggml_get_unary_op(n[1]) != GGML_UNARY_OP_TANH || ggml_get_unary_op(n[3]) != GGML_UNARY_OP_SIGMOID ||
+        ggml_get_unary_op(n[7]) != GGML_UNARY_OP_TANH) {
+        return false;
+    }
+    const ggml_tensor * g = n[0]->src[0];
+    const ggml_tensor * u = n[6]->src[0];
+    auto const & is_pair = [](const ggml_tensor * t, const ggml_tensor * x, const ggml_tensor * y) {
+        return (t->src[0] == x && t->src[1] == y) || (t->src[0] == y && t->src[1] == x);
+    };
+    if (n[1]->src[0] != n[0] || n[2]->src[0] != n[1] || n[3]->src[0] != g || !is_pair(n[4], n[2], n[3]) ||
+        u != n[5] || n[7]->src[0] != n[6] || n[8]->src[0] != n[7] || !is_pair(n[9], n[4], n[8])) {
+        return false;
+    }
+    // intermediates are used only inside the pattern
+    for (int k : { 0, 1, 2, 3, 4, 6, 7, 8 }) {
+        if (!ggml_node_has_n_uses(cgraph, node_idx + k, 1)) {
+            return false;
+        }
+    }
+    // pure scales, no bias
+    for (int k : { 0, 2, 6, 8 }) {
+        float bias;
+        memcpy(&bias, (const float *) n[k]->op_params + 1, sizeof(float));
+        if (bias != 0.0f) {
+            return false;
+        }
+    }
+    // contiguous rows in g and u, contiguous output, 3D
+    for (const ggml_tensor * t : { g, u, (const ggml_tensor *) n[9] }) {
+        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || t->ne[3] != 1 || t->ne[1] > 65535 || t->ne[2] > 65535) {
+            return false;
+        }
+    }
+    return ggml_is_contiguous(n[9]);
+}
+
 bool ggml_vk_can_fuse_snake(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
     GGML_UNUSED(ctx);
     if (!ggml_can_fuse(cgraph, node_idx, snake_pattern)) {
@@ -17702,6 +17789,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_topk_qsa = false;
         ctx->fused_hc_post_gate = false;
         ctx->fused_l2_norm_clip = false;
+        ctx->fused_situ = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         const char *fusion_string {};
         ctx->epilogue = nullptr;
@@ -17837,6 +17925,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 op_srcs_fused_elementwise[0] = false;
                 op_srcs_fused_elementwise[1] = false;
                 op_srcs_fused_elementwise[2] = false;
+            } else if (ggml_vk_can_fuse_situ(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = (int) situ_pattern.size() - 1;
+                ctx->fused_situ = true;
+                fusion_string = "SITU";
+                std::fill_n(op_srcs_fused_elementwise, situ_pattern.size(), true);
             } else if (ggml_vk_can_fuse_l2_norm_clip(ctx, cgraph, i, true)) {
                 ctx->num_additional_fused_ops = 2;
                 ctx->fused_l2_norm_clip = true;
@@ -17969,6 +18062,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_qsa = false;
                 ctx->fused_hc_post_gate = false;
                 ctx->fused_l2_norm_clip = false;
+                ctx->fused_situ = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 fusion_string = nullptr;
             }
@@ -18155,6 +18249,16 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             return false;
         };
 
+        // the situ chain has independent halves and a view inside, protect all of its nodes from both passes below
+        auto const &in_situ_pattern = [&](int n) -> bool {
+            for (int o = 0; o < (int) situ_pattern.size(); ++o) {
+                if (n - o >= 0 && match_pattern(situ_pattern, n - o)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
         auto const &keep_pattern = [&](const std::initializer_list<ggml_op> &pattern) -> bool {
             if (match_pattern(pattern, first_unused)) {
                 for (size_t j = 0; j < pattern.size(); ++j) {
@@ -18223,6 +18327,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             continue;
         }
         if (keep_pattern(l2_norm_clip_pattern)) {
+            continue;
+        }
+        if (keep_pattern(situ_pattern)) {
             continue;
         }
         if (keep_pattern(topk_qsa_pattern)) {
@@ -18306,6 +18413,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(snake_pattern, j) ||
                 match_pattern(l2_norm_clip_mul_pattern, j) ||
                 match_pattern(l2_norm_clip_pattern, j) ||
+                in_situ_pattern(j) ||
                 in_qsa_pattern(j) ||
                 match_pattern(rms_norm_mul_add_mul_pattern, j) ||
                 match_pattern(rms_norm_mul_add_pattern, j) ||
@@ -18472,6 +18580,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     continue;
                 }
                 if (!is_empty(graph->nodes[j])) {
+                    continue;
+                }
+                if (in_situ_pattern(j)) {
                     continue;
                 }
                 bool ok = true;
