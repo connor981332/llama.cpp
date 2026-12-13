@@ -10601,6 +10601,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         // More lanes per row improve grouped decode throughput.
         tuning_params.row_split = 4;
     }
+    // Alchemist grouped decode: at most two rows per thread. With all four rows of a 4-row tile in one thread
+    // (row_split 1, e.g. GQA 3), ANV compiles the shader SIMD8 with 251 spills and a 256-cell call takes 92 us instead of 20.
+    const bool alchemist_gqa_decode = ggml_vk_intel_alchemist(ctx->device) && gqa_ratio > 1 && N <= 8 &&
+                                      tuning_params.path == FA_SCALAR && tuning_params.block_rows >= 4;
+    if (alchemist_gqa_decode && tuning_params.row_split < tuning_params.block_rows / 2) {
+        tuning_params.row_split = tuning_params.block_rows / 2;
+    }
 
     const uint32_t q_stride = (uint32_t)(nbq1 / ggml_type_size(q->type));
     const uint32_t q_stride_eff = gqa_ratio > 1 ? (uint32_t)(nbq2 / ggml_type_size(q->type)) : q_stride;
@@ -10797,7 +10804,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         const uint32_t per_blocks = CEIL_DIV(total_blocks, split_k);
         split_k = CEIL_DIV(total_blocks, per_blocks);
     } else if (gqa_ratio > 1) {
-        const uint32_t target_wgs = one_wave ? shader_core_count : shader_core_count * 2;
+        // Alchemist grouped decode: twice as many KV splits hide more of the K/V load latency (-25% at 4K-64K cells)
+        const uint32_t target_wgs = one_wave ? shader_core_count : shader_core_count * (alchemist_gqa_decode ? 4 : 2);
         split_k = std::max(1u, target_wgs / (workgroups_x * workgroups_y * workgroups_z));
     } else if (gqa_ratio <= 1) {
         uint32_t total_wgs_no_split = Tr * workgroups_y * workgroups_z;
