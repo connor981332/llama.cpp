@@ -610,6 +610,13 @@ static constexpr std::initializer_list<ggml_op> depth_mix_norm_rep_pattern { GGM
 static constexpr std::initializer_list<ggml_op> depth_mix_rep_pattern      { GGML_OP_CONCAT, GGML_OP_REPEAT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX,
                                                                              GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_MUL_MAT };
 
+// short conv (Inkling 2), no rollback slots, no input-dependent taps:
+// CONCAT(past, cur^T) -> VIEW(tail), VIEW(cell), CPY (state store), SSM_CONV -> RESHAPE -> ADD(cur) -> SCALE [-> ADD(residual)]
+static constexpr std::initializer_list<ggml_op> short_conv_res_pattern     { GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV,
+                                                                             GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_SCALE, GGML_OP_ADD };
+static constexpr std::initializer_list<ggml_op> short_conv_pattern         { GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV,
+                                                                             GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_SCALE };
+
 static constexpr std::initializer_list<ggml_op> topk_qsa_pattern { GGML_OP_GET_ROWS, GGML_OP_PERMUTE,
                                                                    GGML_OP_CONT,     GGML_OP_CPY,
                                                                    GGML_OP_RESHAPE,  GGML_OP_ADD,
@@ -1079,6 +1086,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_l2_norm_clip_f32;
     vk_pipeline pipeline_situ_f32;
     vk_pipeline pipeline_depth_mix_f32;
+    vk_pipeline pipeline_short_conv_f32;
     vk_pipeline pipeline_snake_f16;
     vk_pipeline pipeline_snake_bf16;
     vk_pipeline pipeline_pool1d_f32;
@@ -1456,6 +1464,7 @@ struct ggml_backend_vk_context {
     bool fused_l2_norm_clip {};
     bool fused_situ {};
     bool fused_depth_mix {};
+    bool fused_short_conv {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER
