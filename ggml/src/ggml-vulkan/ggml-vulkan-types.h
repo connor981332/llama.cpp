@@ -596,6 +596,10 @@ static constexpr std::initializer_list<ggml_op> snake_pattern              { GGM
 static constexpr std::initializer_list<ggml_op> l2_norm_clip_mul_pattern   { GGML_OP_MUL, GGML_OP_L2_NORM, GGML_OP_SCALE };
 static constexpr std::initializer_list<ggml_op> l2_norm_clip_pattern       { GGML_OP_L2_NORM, GGML_OP_SCALE };
 
+// situ(g, u) = s2*tanh(s1*g) * sigmoid(g) * s4*tanh(s3*u)  (Inkling 2 MoE), u is a view placed between the two halves
+static constexpr std::initializer_list<ggml_op> situ_pattern { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL,
+                                                               GGML_OP_VIEW,  GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_MUL };
+
 static constexpr std::initializer_list<ggml_op> topk_qsa_pattern { GGML_OP_GET_ROWS, GGML_OP_PERMUTE,
                                                                    GGML_OP_CONT,     GGML_OP_CPY,
                                                                    GGML_OP_RESHAPE,  GGML_OP_ADD,
@@ -1063,6 +1067,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_out_prod_f32;
     vk_pipeline pipeline_snake_f32;
     vk_pipeline pipeline_l2_norm_clip_f32;
+    vk_pipeline pipeline_situ_f32;
     vk_pipeline pipeline_snake_f16;
     vk_pipeline pipeline_snake_bf16;
     vk_pipeline pipeline_pool1d_f32;
@@ -1438,6 +1443,7 @@ struct ggml_backend_vk_context {
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
     bool fused_l2_norm_clip {};
+    bool fused_situ {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER

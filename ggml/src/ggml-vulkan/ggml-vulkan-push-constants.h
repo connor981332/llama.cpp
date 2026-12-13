@@ -778,6 +778,14 @@ struct vk_op_l2_norm_clip_push_constants {
     float scale;
 };
 
+struct vk_op_situ_push_constants {
+    uint32_t ne0, ne1, ne2;
+    uint32_t g_off, g_s1, g_s2;
+    uint32_t u_off, u_s1, u_s2;
+    uint32_t d_off;
+    float s1, s2, s3, s4;
+};
+
 struct vk_op_pool1d_push_constants {
     uint32_t IL;
     uint32_t OL;

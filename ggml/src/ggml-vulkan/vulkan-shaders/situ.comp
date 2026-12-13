@@ -1,0 +1,54 @@
+#version 450
+
+// Fused SITU activation (Inkling 2 MoE):
+//   d = (s2 * tanh(s1 * g)) * sigmoid(g) * (s4 * tanh(s3 * u))
+// g and u may be strided views (e.g. the halves of a fused gate_up result); rows are contiguous.
+// tanh and sigmoid use the same formulas as unary.comp.
+
+#include "types.glsl"
+
+layout (binding = 0) readonly  buffer G {float data_g[];};
+layout (binding = 1) readonly  buffer U {float data_u[];};
+layout (binding = 2) writeonly buffer D {float data_d[];};
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter {
+    uint ne0;
+    uint ne1;
+    uint ne2;
+    uint g_off;
+    uint g_s1;
+    uint g_s2;
+    uint u_off;
+    uint u_s1;
+    uint u_s2;
+    uint d_off;
+    float s1;
+    float s2;
+    float s3;
+    float s4;
+} p;
+
+float op_tanh(float x) {
+    return 1.0f - 2.0f / (exp(2.0f*x) + 1.0f);
+}
+
+float op_sigmoid(float x) {
+    return 1.0f / (1.0f + exp(-x));
+}
+
+void main() {
+    const uint i0 = gl_GlobalInvocationID.x;
+    const uint i1 = gl_GlobalInvocationID.y;
+    const uint i2 = gl_GlobalInvocationID.z;
+    if (i0 >= p.ne0 || i1 >= p.ne1 || i2 >= p.ne2) return;
+
+    const float g = data_g[p.g_off + i2*p.g_s2 + i1*p.g_s1 + i0];
+    const float u = data_u[p.u_off + i2*p.u_s2 + i1*p.u_s1 + i0];
+
+    const float a = (p.s2 * op_tanh(p.s1 * g)) * op_sigmoid(g);
+    const float b = p.s4 * op_tanh(p.s3 * u);
+
+    data_d[p.d_off + (i2*p.ne1 + i1)*p.ne0 + i0] = a * b;
+}
