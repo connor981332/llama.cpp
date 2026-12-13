@@ -767,6 +767,17 @@ struct vk_op_snake_push_constants {
     uint32_t ne1;
 };
 
+struct vk_op_l2_norm_clip_push_constants {
+    uint32_t ne00;
+    uint32_t nrows;
+    uint32_t a_offset;
+    uint32_t b_offset;
+    uint32_t d_offset;
+    uint32_t has_mul;
+    float eps;
+    float scale;
+};
+
 struct vk_op_pool1d_push_constants {
     uint32_t IL;
     uint32_t OL;
