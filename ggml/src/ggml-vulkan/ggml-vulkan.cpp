@@ -7159,6 +7159,11 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
             if (m < 4096 && k >= 1024) {
                 dmmv_wg = DMMV_WG_SIZE_LARGE;
             }
+            // Alchemist: the one-subgroup workgroup is 2.3x slower for short rows too (8 experts, k = 512, m = 2048:
+            // 64 vs 28 us), while q5_K prefers it (16.5 vs 46 us)
+            if (ggml_vk_intel_alchemist(ctx->device) && k < 1024) {
+                dmmv_wg = DMMV_WG_SIZE_LARGE;
+            }
         } else {
             if (m <= 8192 && k >= 1024) {
                 dmmv_wg = DMMV_WG_SIZE_LARGE;
