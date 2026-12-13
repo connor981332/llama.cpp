@@ -1,0 +1,70 @@
+#version 450
+
+// Fused loop controller of Inkling 2, first half (a port of the CUDA kernel, #33060):
+//   gate[r, t] = rsqrt(mean(cur^2) + eps) * (w[r, 0:n] . cur[:, t]) + rsqrt(mean(msg^2) + eps) * (w[r, n:2n] . msg[:, t])
+// which is MUL_MAT(w_down, RMS_NORM(CONCAT(cur, msg))) with the norms folded into the dot products.
+// One workgroup per (rank row r, token t). cur and msg are read with element strides (s0) and token strides (s1),
+// so a column of a [k, n, T] tensor can be read without the copy. Shared-memory reductions only (no subgroup ops).
+
+#include "types.glsl"
+
+#extension GL_EXT_control_flow_attributes : enable
+
+#define BLOCK_SIZE 256
+
+layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly  buffer C {float data_c[];};
+layout (binding = 1) readonly  buffer M {float data_m[];};
+layout (binding = 2) readonly  buffer W {float data_w[];};
+layout (binding = 3) writeonly buffer G {float data_g[];};
+
+layout (push_constant) uniform parameter {
+    uint n;
+    uint rank;
+    uint c_off;
+    uint c_s0;
+    uint c_s1;
+    uint m_off;
+    uint m_s0;
+    uint m_s1;
+    uint w_off;
+    uint w_s1;
+    uint g_off;
+    uint g_s1;
+    float eps;
+} p;
+
+shared vec4 red[BLOCK_SIZE];
+
+void main() {
+    const uint r   = gl_WorkGroupID.x;
+    const uint t   = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x;
+
+    const uint cb = p.c_off + t*p.c_s1;
+    const uint mb = p.m_off + t*p.m_s1;
+    const uint wb = p.w_off + r*p.w_s1;
+
+    // x: cur . cur, y: msg . msg, z: w0 . cur, w: w1 . msg
+    vec4 acc = vec4(0.0f);
+    for (uint i = tid; i < p.n; i += BLOCK_SIZE) {
+        const float c = data_c[cb + i*p.c_s0];
+        const float m = data_m[mb + i*p.m_s0];
+        acc += vec4(c*c, m*m, data_w[wb + i]*c, data_w[wb + p.n + i]*m);
+    }
+
+    red[tid] = acc;
+    barrier();
+    [[unroll]] for (uint s = BLOCK_SIZE/2; s > 0; s >>= 1) {
+        if (tid < s) {
+            red[tid] += red[tid + s];
+        }
+        barrier();
+    }
+
+    if (tid == 0) {
+        const vec4 v = red[0];
+        data_g[p.g_off + t*p.g_s1 + r] = inversesqrt(v.x/float(p.n) + p.eps)*v.z + inversesqrt(v.y/float(p.n) + p.eps)*v.w;
+    }
+}

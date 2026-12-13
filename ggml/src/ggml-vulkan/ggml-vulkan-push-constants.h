@@ -805,6 +805,25 @@ struct vk_op_short_conv_push_constants {
     float scale, bias;
 };
 
+struct vk_op_loop_ctrl_down_push_constants {
+    uint32_t n, rank;
+    uint32_t c_off, c_s0, c_s1;
+    uint32_t m_off, m_s0, m_s1;
+    uint32_t w_off, w_s1;
+    uint32_t g_off, g_s1;
+    float eps;
+};
+
+struct vk_op_loop_ctrl_up_push_constants {
+    uint32_t n, rank;
+    uint32_t c_off, c_s0, c_s1;
+    uint32_t m_off, m_s0, m_s1;
+    uint32_t g_off, g_s1;
+    uint32_t wg_off, wg_s1;
+    uint32_t wf_off, wf_s1;
+    uint32_t d_off, d_s1;
+};
+
 struct vk_op_pool1d_push_constants {
     uint32_t IL;
     uint32_t OL;
