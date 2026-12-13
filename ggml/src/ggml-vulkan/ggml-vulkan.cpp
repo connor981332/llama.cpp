@@ -4714,6 +4714,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     ggml_vk_create_pipeline(device, device->pipeline_out_prod_f32, "out_prod_f32", out_prod_f32_len, out_prod_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {256, 1, 1}, {}, 1);
 
+    ggml_vk_create_pipeline(device, device->pipeline_l2_norm_clip_f32, "l2_norm_clip_f32", l2_norm_clip_f32_len, l2_norm_clip_f32_data, "main", 3, sizeof(vk_op_l2_norm_clip_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_snake_f32,  "snake_f32",  snake_f32_len,  snake_f32_data,  "main", 4, sizeof(vk_op_snake_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_snake_f16,  "snake_f16",  snake_f16_len,  snake_f16_data,  "main", 4, sizeof(vk_op_snake_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_snake_bf16, "snake_bf16", snake_bf16_len, snake_bf16_data, "main", 4, sizeof(vk_op_snake_push_constants), {512, 1, 1}, {}, 1);
@@ -14936,6 +14937,40 @@ void ggml_vk_snake_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& sub
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, a_buf, inv_b_buf, dst_buf }, pc, ggml_vk_nrows_elements(pc.ne));
 }
 
+// clip: [MUL ->] L2_NORM -> SCALE, one workgroup per row
+void ggml_vk_l2_norm_clip_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx) {
+    const bool has_mul = cgraph->nodes[node_idx]->op == GGML_OP_MUL;
+    const ggml_tensor * l2   = cgraph->nodes[node_idx + (has_mul ? 1 : 0)];
+    ggml_tensor *       dst  = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
+    const ggml_tensor * a    = l2->src[0];
+    const ggml_tensor * b    = nullptr;
+    if (has_mul) {
+        const ggml_tensor * mul = cgraph->nodes[node_idx];
+        a = mul->src[0];
+        b = mul->src[1];
+    }
+
+    vk_pipeline pipeline = ctx->device->pipeline_l2_norm_clip_f32;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    vk_subbuffer a_buf = ggml_vk_tensor_subbuffer(ctx, a, true);
+    vk_subbuffer b_buf = b ? ggml_vk_tensor_subbuffer(ctx, b, true) : a_buf;
+    vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
+
+    vk_op_l2_norm_clip_push_constants pc{};
+    pc.ne00     = (uint32_t)a->ne[0];
+    pc.nrows    = (uint32_t)ggml_nrows(a);
+    pc.a_offset = get_misalign_bytes(ctx, a) / sizeof(float);
+    pc.b_offset = b ? get_misalign_bytes(ctx, b) / sizeof(float) : pc.a_offset;
+    pc.d_offset = get_misalign_bytes(ctx, dst) / sizeof(float);
+    pc.has_mul  = b ? 1 : 0;
+    memcpy(&pc.eps, l2->op_params, sizeof(float));
+    memcpy(&pc.scale, dst->op_params, sizeof(float));
+
+    std::array<uint32_t, 3> elements = { std::min(pc.nrows, 512u), CEIL_DIV(pc.nrows, 512u), 1 };
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a_buf, b_buf, d_buf }, pc, elements);
+}
+
 void ggml_vk_pool_1d(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
     uint32_t op = static_cast<uint32_t>(dst->op_params[0]);
     const int32_t k0 = dst->op_params[1];
@@ -15464,7 +15499,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_MUL:
-        if (ctx->num_additional_fused_ops && !ctx->epilogue) {
+        if (ctx->fused_l2_norm_clip) {
+            ggml_vk_l2_norm_clip_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
+        } else if (ctx->num_additional_fused_ops && !ctx->epilogue) {
             ggml_vk_snake_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
         } else {
             ggml_vk_mul(ctx, compute_ctx, src0, src1, node);
@@ -15582,7 +15619,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_L2_NORM:
-        ggml_vk_l2_norm(ctx, compute_ctx, src0, node);
+        if (ctx->fused_l2_norm_clip) {
+            ggml_vk_l2_norm_clip_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
+        } else {
+            ggml_vk_l2_norm(ctx, compute_ctx, src0, node);
+        }
 
         break;
     case GGML_OP_UNARY:
@@ -17262,6 +17303,43 @@ bool ggml_vk_can_fuse_rms_norm_set_rows(ggml_backend_vk_context * ctx, const str
     return true;
 }
 
+static bool ggml_vk_can_fuse_l2_norm_clip(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, bool with_mul) {
+    if (!(with_mul ? ggml_can_fuse(cgraph, node_idx, l2_norm_clip_mul_pattern) : ggml_can_fuse(cgraph, node_idx, l2_norm_clip_pattern))) {
+        return false;
+    }
+    const ggml_tensor * first = cgraph->nodes[node_idx];
+    const ggml_tensor * l2    = cgraph->nodes[node_idx + (with_mul ? 1 : 0)];
+    const ggml_tensor * scale = cgraph->nodes[node_idx + (with_mul ? 2 : 1)];
+    if (l2->src[0] != (with_mul ? first : l2->src[0])) {
+        return false;
+    }
+    const ggml_tensor * a = with_mul ? first->src[0] : l2->src[0];
+    if (scale->src[0] != l2 || a->type != GGML_TYPE_F32 || l2->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32) {
+        return false;
+    }
+    // SCALE has a bias term (scale_bias); only a pure scale is fused
+    float bias;
+    memcpy(&bias, (const float *) scale->op_params + 1, sizeof(float));
+    if (bias != 0.0f) {
+        return false;
+    }
+    if (!ggml_is_contiguous(a) || !ggml_is_contiguous(scale)) {
+        return false;
+    }
+    if (with_mul) {
+        const ggml_tensor * b = first->src[1];
+        if (first->src[0] == nullptr || b == nullptr || b->type != GGML_TYPE_F32 || first->type != GGML_TYPE_F32 ||
+            !ggml_are_same_shape(a, b) || !ggml_is_contiguous(b)) {
+            return false;
+        }
+    }
+    if (ggml_nrows(a) > 512u * 65535u) {
+        return false;
+    }
+    GGML_UNUSED(ctx);
+    return true;
+}
+
 bool ggml_vk_can_fuse_snake(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
     GGML_UNUSED(ctx);
     if (!ggml_can_fuse(cgraph, node_idx, snake_pattern)) {
@@ -17623,6 +17701,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_topk_moe_scale = false;
         ctx->fused_topk_qsa = false;
         ctx->fused_hc_post_gate = false;
+        ctx->fused_l2_norm_clip = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         const char *fusion_string {};
         ctx->epilogue = nullptr;
@@ -17758,6 +17837,17 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 op_srcs_fused_elementwise[0] = false;
                 op_srcs_fused_elementwise[1] = false;
                 op_srcs_fused_elementwise[2] = false;
+            } else if (ggml_vk_can_fuse_l2_norm_clip(ctx, cgraph, i, true)) {
+                ctx->num_additional_fused_ops = 2;
+                ctx->fused_l2_norm_clip = true;
+                fusion_string = "MUL_L2_NORM_SCALE";
+                // whole rows are read before any element is written, by one workgroup per row
+                std::fill_n(op_srcs_fused_elementwise, 3, true);
+            } else if (ggml_vk_can_fuse_l2_norm_clip(ctx, cgraph, i, false)) {
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_l2_norm_clip = true;
+                fusion_string = "L2_NORM_SCALE";
+                std::fill_n(op_srcs_fused_elementwise, 2, true);
             } else if (ggml_vk_can_fuse_snake(ctx, cgraph, i)) {
                 ctx->num_additional_fused_ops = 4;
                 fusion_string = "SNAKE";
@@ -17878,6 +17968,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_moe_scale = false;
                 ctx->fused_topk_qsa = false;
                 ctx->fused_hc_post_gate = false;
+                ctx->fused_l2_norm_clip = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 fusion_string = nullptr;
             }
@@ -18128,6 +18219,12 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         if (keep_pattern(snake_pattern)) {
             continue;
         }
+        if (keep_pattern(l2_norm_clip_mul_pattern)) {
+            continue;
+        }
+        if (keep_pattern(l2_norm_clip_pattern)) {
+            continue;
+        }
         if (keep_pattern(topk_qsa_pattern)) {
             continue;
         }
@@ -18207,6 +18304,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(topk_moe_early_softmax, j) ||
                 match_pattern(topk_moe_late_softmax, j) ||
                 match_pattern(snake_pattern, j) ||
+                match_pattern(l2_norm_clip_mul_pattern, j) ||
+                match_pattern(l2_norm_clip_pattern, j) ||
                 in_qsa_pattern(j) ||
                 match_pattern(rms_norm_mul_add_mul_pattern, j) ||
                 match_pattern(rms_norm_mul_add_pattern, j) ||

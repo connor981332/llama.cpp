@@ -602,6 +602,10 @@ static constexpr std::initializer_list<ggml_op> snake_pattern              { GGM
                                                                              GGML_OP_SQR,      GGML_OP_MUL,
                                                                              GGML_OP_ADD };
 
+// clip(x, w, t) = t * l2_norm(x * w, t)  (Inkling 2 Q/K/R)
+static constexpr std::initializer_list<ggml_op> l2_norm_clip_mul_pattern   { GGML_OP_MUL, GGML_OP_L2_NORM, GGML_OP_SCALE };
+static constexpr std::initializer_list<ggml_op> l2_norm_clip_pattern       { GGML_OP_L2_NORM, GGML_OP_SCALE };
+
 static constexpr std::initializer_list<ggml_op> topk_qsa_pattern { GGML_OP_GET_ROWS, GGML_OP_PERMUTE,
                                                                    GGML_OP_CONT,     GGML_OP_CPY,
                                                                    GGML_OP_RESHAPE,  GGML_OP_ADD,
@@ -1079,6 +1083,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_col2im_1d_bf16;
     vk_pipeline pipeline_out_prod_f32;
     vk_pipeline pipeline_snake_f32;
+    vk_pipeline pipeline_l2_norm_clip_f32;
     vk_pipeline pipeline_snake_f16;
     vk_pipeline pipeline_snake_bf16;
     vk_pipeline pipeline_pool1d_f32;
@@ -1481,6 +1486,7 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    bool fused_l2_norm_clip {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER
