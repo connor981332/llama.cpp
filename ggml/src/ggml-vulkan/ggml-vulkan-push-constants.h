@@ -786,6 +786,17 @@ struct vk_op_situ_push_constants {
     float s1, s2, s3, s4;
 };
 
+struct vk_op_depth_mix_push_constants {
+    uint32_t n, B, Q;
+    uint32_t s_off, s_s1, s_s2;
+    uint32_t c_off, c_s2;
+    uint32_t q_off, q_s1;
+    uint32_t d_off;
+    uint32_t norm_cur;
+    float eps;
+    float scale;
+};
+
 struct vk_op_pool1d_push_constants {
     uint32_t IL;
     uint32_t OL;
