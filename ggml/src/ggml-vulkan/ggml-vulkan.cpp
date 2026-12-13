@@ -6252,9 +6252,14 @@ vk_device ggml_vk_get_device(size_t idx) {
 #if defined(VK_KHR_cooperative_matrix)
         device->xe_fa_support = device->coopmat_support && device->properties.limits.maxComputeSharedMemorySize >= 48 * 1024 &&
                                 device->workgroup_memory_explicit_layout && device->workgroup_memory_explicit_layout_16bit &&
-                                ((device->vendor_id == VK_VENDOR_ID_INTEL && (device->architecture == INTEL_XE2 || (device->architecture == INTEL_XE1 && device->uma))) ||
+                                ((device->vendor_id == VK_VENDOR_ID_INTEL && (device->architecture == INTEL_XE2 ||
+                                  (device->architecture == INTEL_XE1 && (device->uma || ggml_vk_intel_alchemist(device))))) ||
                                  (device->subgroup_size == 32 && device->coopmat_support_16x16x16_f32acc && (getenv("GGML_VK_FORCE_XE_FA") != nullptr)));
 #endif
+
+        if (getenv("GGML_VK_DISABLE_XE_FA") != nullptr) {
+            device->xe_fa_support = false;
+        }
 
         ggml_vk_load_shaders(device);
 
@@ -10304,13 +10309,21 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         return t->nb[1] % in == 0 && t->nb[2] % in == 0 && t->nb[3] % in == 0 && ggml_vk_tensor_buffer_offset(ctx, t) % in == 0;
     };
     auto vk_dev = ctx->device.get();
-    const bool xe_fa_supported_platform = vk_dev->xe_fa_support && vk_dev->properties.deviceID != 0xFD80 && vk_dev->properties.deviceID != 0xFD81;
     const uint32_t pv_ratio = uint32_t(neq2 / nev2);
     const bool xe_fa_decode = neq1 <= 8 && pv_ratio <= 64;
+    // discrete Xe1 (Alchemist): the xe decode kernel is slower than the scalar path, use xe for prefill only
+    const bool xe_fa_dgpu_xe1 = vk_dev->architecture == INTEL_XE1 && !vk_dev->uma;
+    const bool xe_fa_supported_platform = vk_dev->xe_fa_support && vk_dev->properties.deviceID != 0xFD80 && vk_dev->properties.deviceID != 0xFD81 &&
+                                          !(xe_fa_dgpu_xe1 && xe_fa_decode);
     auto xe_fa_kv_type_ok = [](ggml_type t) { return t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0; };
-    const bool xe_fa_kv_ok = xe_fa_kv_type_ok(k->type) && xe_fa_kv_type_ok(v->type) &&
-                             ((k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16) ||
-                              (xe_fa_decode && !kv_rows && vk_dev->architecture == INTEL_XE2));
+    // discrete Xe1 prefill with a quantized cache: K/V are dequantized to f16 scratch first (use_dequant_kv)
+    const bool xe_fa_prefill_dequant = xe_fa_dgpu_xe1 && !xe_fa_decode && !kv_rows && neq1 >= 64 &&
+                                       k_quant && v_quant && k->type != GGML_TYPE_F32 && v->type != GGML_TYPE_F32 &&
+                                       ctx->device->pipeline_dequant_transpose[k->type] && ctx->device->pipeline_dequant_transpose[v->type];
+    const bool xe_fa_kv_ok = (xe_fa_kv_type_ok(k->type) && xe_fa_kv_type_ok(v->type) &&
+                              ((k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16) ||
+                               (xe_fa_decode && !kv_rows && vk_dev->architecture == INTEL_XE2))) ||
+                             xe_fa_prefill_dequant;
     auto tensor_aligned_for_xe_fa = [&](const ggml_tensor * t) {
         if (t->type == GGML_TYPE_F16) {
             return tensor_aligned_with(t, 16u);
@@ -10370,7 +10383,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                 dequant_kv_sz <= ctx->device->max_memory_allocation_size &&
                                 (copy_dense_kv || (pack_fits(pack_k, k_nel) && pack_fits(pack_v, v_nel))) &&
                                 // Intel Xe1 regresses, see PR 25494
-                                (ctx->device->vendor_id != VK_VENDOR_ID_INTEL || xe_fa_rows_prefill ||
+                                (ctx->device->vendor_id != VK_VENDOR_ID_INTEL || xe_fa_rows_prefill || (xe_fa_candidate && xe_fa_prefill_dequant) ||
                                  (ctx->device->coopmat_support && ctx->device->architecture != vk_device_architecture::INTEL_XE1)) &&
                                 (dequant_cache || !ctx->device->coopmat2 || cm2_dequant_kv || rows_compact);
     const bool use_kv_rows = kv_rows && (!use_dequant_kv || dequant_cache);
@@ -10571,7 +10584,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     // quantized K/V prefill reads the f16 copy written by the dequant pass
     const bool xe_fa_dequant_prefill = xe_fa_usage && !xe_fa_decode && use_dequant_kv && !kv_raw_strided;
-    bool xe_fa_opt = (xe_fa_candidate || xe_fa_dequant_prefill) && !use_sparse && (!kv_rows || compact_kv || !xe_fa_rows_prefill);
+    bool xe_fa_opt = ((xe_fa_candidate && !xe_fa_prefill_dequant) || xe_fa_dequant_prefill) && !use_sparse && (!kv_rows || compact_kv || !xe_fa_rows_prefill);
     bool xe_fa_use_2phases = false;
     std::pair<vk_pipeline, vk_pipeline> xe_fa_pipeline_dual_phases = { nullptr , nullptr };
     vk_pipeline xe_fa_pipeline = nullptr;
