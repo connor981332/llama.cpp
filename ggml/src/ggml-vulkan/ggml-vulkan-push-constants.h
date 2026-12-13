@@ -827,6 +827,14 @@ struct vk_op_depth_mix_push_constants {
     float scale;
 };
 
+struct vk_op_short_conv_push_constants {
+    uint32_t C, K, Ts, S;
+    uint32_t p_off, p_s1, p_s2;
+    uint32_t x_off, w_off, r_off, has_res, d_off;
+    uint32_t st_off, st_s;
+    float scale, bias;
+};
+
 struct vk_op_pool1d_push_constants {
     uint32_t IL;
     uint32_t OL;
