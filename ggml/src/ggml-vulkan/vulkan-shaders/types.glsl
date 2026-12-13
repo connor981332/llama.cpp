@@ -568,6 +568,14 @@ struct block_iq1_m_packed64 {
 #endif
 
 // IQ1/IQ2/IQ3 grid tables are read from a storage buffer and copied to shared memory by init_iq_shmem.
+// A shader that defines IQ_GRID_SPEC (the mat-vec shaders) sizes the shared copy with the specialization
+// constant IQ_GRID_SHMEM_LEN and can read the grid from the buffer instead (IQ_GRID_FROM_BUFFER), with a
+// one-entry shared array: on Intel Alchemist the shared copy limits occupancy (e.g. 8 KB per workgroup).
+#ifdef IQ_GRID_SPEC
+#define IQ_GRID_LEN(n) IQ_GRID_SHMEM_LEN
+#else
+#define IQ_GRID_LEN(n) n
+#endif
 // The binding and offsets must match IQ_GRID_BINDING and vk_iq_grids in ggml-vulkan.
 #define IQ_GRID_BINDING 12
 // Offsets are in bytes; divide by the element size when indexing.
@@ -622,11 +630,11 @@ void init_iq_shmem(uvec3 wgsize)
 layout (binding = IQ_GRID_BINDING) readonly buffer IQGrid { uvec2 iq_grid[]; };
 
 #if defined(DATA_A_IQ2_S)
-shared uvec2 iq2s_grid[1024];
+shared uvec2 iq2s_grid[IQ_GRID_LEN(1024)];
 #elif defined(DATA_A_IQ2_XS)
-shared uvec2 iq2xs_grid[512];
+shared uvec2 iq2xs_grid[IQ_GRID_LEN(512)];
 #else
-shared uvec2 iq2xxs_grid[256];
+shared uvec2 iq2xxs_grid[IQ_GRID_LEN(256)];
 #endif
 #endif
 
@@ -742,9 +750,9 @@ void init_iq_shmem(uvec3 wgsize)
 layout (binding = IQ_GRID_BINDING) readonly buffer IQGrid { uint32_t iq_grid[]; };
 
 #if defined(DATA_A_IQ3_S)
-shared uint32_t iq3s_grid[512];
+shared uint32_t iq3s_grid[IQ_GRID_LEN(512)];
 #else
-shared uint32_t iq3xxs_grid[256];
+shared uint32_t iq3xxs_grid[IQ_GRID_LEN(256)];
 #endif
 #endif
 

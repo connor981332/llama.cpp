@@ -1,9 +1,16 @@
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 
+// Grid lookups: from the shared copy, or straight from the buffer (see IQ_GRID_SPEC in types.glsl)
+layout (constant_id = 3) const bool IQ_GRID_FROM_BUFFER = false;
+layout (constant_id = 4) const uint IQ_GRID_SHMEM_LEN = 1024;
+#define IQ_GRID_SPEC
+
 #include "mul_mat_vec_base.glsl"
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+#define IQ_GRID_LOOKUP(i) (IQ_GRID_FROM_BUFFER ? iq_grid[IQ2S_GRID_OFFSET / 8 + (i)] : iq2s_grid[i])
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
@@ -24,7 +31,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
         [[unroll]] for (uint l = 0; l < 2; ++l) {
             const uint8_t sign = sign16[l];
             const uint qs = qs16[l] | ((qh << (8 - nibble_shift - 2 * l)) & 0x300);
-            const uvec2 grid = iq2s_grid[qs];
+            const uvec2 grid = IQ_GRID_LOOKUP(qs);
             const vec4 grid0 = vec4(unpack8(grid.x));
             const vec4 grid1 = vec4(unpack8(grid.y));
 
@@ -76,7 +83,9 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 void main() {
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
 
-    init_iq_shmem(gl_WorkGroupSize);
+    if (!IQ_GRID_FROM_BUFFER) {
+        init_iq_shmem(gl_WorkGroupSize);
+    }
 
     // do NUM_ROWS at a time, unless there aren't enough remaining rows
     if (first_row + NUM_ROWS <= p.stride_d) {
