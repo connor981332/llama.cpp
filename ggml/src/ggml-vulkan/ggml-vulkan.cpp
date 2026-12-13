@@ -3558,8 +3558,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const bool rdna3 = device->architecture == AMD_RDNA3;
         const bool rdna4 = device->architecture == AMD_RDNA4;
 
-        cm1_create({GGML_TYPE_F32, GGML_TYPE_F32, false, false}, tc_mm, "matmul_f32_f32",     MATMUL_SHADERS(matmul_f32_f32_cm1),     sizeof(vk_mat_mat_push_constants), 3);
-        cm1_create({GGML_TYPE_F32, GGML_TYPE_F16, false, false}, tc_mm, "matmul_f32_f16",     MATMUL_SHADERS(matmul_f32_f16_cm1),     sizeof(vk_mat_mat_push_constants), 3);
+        if (ggml_vk_intel_alchemist(device) && device->fp16) {
+            const std::vector<vk_tile_config> tc_mm_scalar = {
+                {{ subgroup_size_32, 32, 32, 16, s_warptile_wm_8, 32, 2, 2, 2, 1, subgroup_size_8 }, s_wg_denoms, s_align},
+                {{ 128, 64, 64, 16, mm_warp_8, 32, 2, 4, 2, 1, mm_warp_8 }, m_wg_denoms, m_align},
+            };
+            create_mm_pipelines({GGML_TYPE_F32, GGML_TYPE_F32, false, false}, tc_mm_scalar, "matmul_f32_f32", MATMUL_SHADERS(matmul_f32_f32), sizeof(vk_mat_mat_push_constants), 3, cm1_spec);
+            create_mm_pipelines({GGML_TYPE_F32, GGML_TYPE_F16, false, false}, tc_mm_scalar, "matmul_f32_f16", MATMUL_SHADERS(matmul_f32_f16), sizeof(vk_mat_mat_push_constants), 3, cm1_spec);
+        } else {
+            cm1_create({GGML_TYPE_F32, GGML_TYPE_F32, false, false}, tc_mm, "matmul_f32_f32", MATMUL_SHADERS(matmul_f32_f32_cm1), sizeof(vk_mat_mat_push_constants), 3);
+            cm1_create({GGML_TYPE_F32, GGML_TYPE_F16, false, false}, tc_mm, "matmul_f32_f16", MATMUL_SHADERS(matmul_f32_f16_cm1), sizeof(vk_mat_mat_push_constants), 3);
+        }
         if (device->coopmat_acc_f16_support) {
             cm1_create({GGML_TYPE_F16, GGML_TYPE_F16, false, true},  tc_mm, "matmul_f16_f16acc", MATMUL_SHADERS(matmul_f16_f16acc_cm1), sizeof(vk_mat_mat_push_constants), 3);
             cm1_create({GGML_TYPE_F16, GGML_TYPE_F32, false, true},  tc_mm, "matmul_f16_f32_f16acc", MATMUL_SHADERS(matmul_f16_f32_f16acc_cm1), sizeof(vk_mat_mat_push_constants), 3);
