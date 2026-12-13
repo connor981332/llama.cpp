@@ -8560,7 +8560,12 @@ vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_t
                          ggml_vk_get_dequantize_mul_mat_vec(ctx, a->type, b_type, b->ne[1], m, a->ne[0]);
     };
     vk_pipeline pipeline;
-    if (ctx->device->integer_dot_signed && b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) &&
+    // Alchemist: for a one-token q8_0 mat-vec with few rows, the dequant shader with four-subgroup workgroups is faster
+    // than MMVQ, which runs one subgroup per workgroup on Intel (m = 260, k = 8192: 26.4 vs 10.9 us; m = 1024,
+    // k = 2304: 9.8 vs 7.7). K-quants at these shapes stay faster with MMVQ.
+    const bool alchemist_small_q8 = !indexed && ggml_vk_intel_alchemist(ctx->device) && a->type == GGML_TYPE_Q8_0 &&
+                                    b->ne[1] == 1 && b->ne[2] * b->ne[3] == 1 && a->ne[1] <= 1024;
+    if (!alchemist_small_q8 && ctx->device->integer_dot_signed && b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) &&
         ggml_vk_dim01_contiguous(b) && (b->ne[1] * b->ne[0]) % 4 == 0 && (swap_inputs || ggml_vk_src1_prec_allows_q8(dst)) &&
         ggml_vk_should_use_mmvq(ctx->device, a->ne[1], b->ne[indexed ? 2 : 1], b->ne[0], a->type)) {
         pipeline = get_pipeline(GGML_TYPE_Q8_1);
