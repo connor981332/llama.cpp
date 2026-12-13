@@ -3,6 +3,10 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 
 #include "mul_mat_vec_base.glsl"
+
+#if defined(DATA_A_NVFP4)
+#define NVFP4_PACKED32_LOADS
+#endif
 #include "dequant_funcs.glsl"
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
