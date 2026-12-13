@@ -89,6 +89,7 @@ layout (constant_id = 10) const uint WARP = 32;
 layout (constant_id = 11) const uint DEVICE_ARCH = 0; // vk_device_architecture (ggml-vulkan.cpp)
 layout (constant_id = 12) const bool USE_MAGIC_BIAS = true;
 #define VK_ARCH_AMD_RDNA4 5u
+#define VK_ARCH_INTEL_XE1 6u
 
 #define BK 32
 #ifdef MUL_MAT_ID
@@ -131,6 +132,10 @@ const uint CM_ELEMS = (TM * TN) / WARP;
 
 // Accumulator row for element e: RDNA4 blocked, RDNA3/3.5 interleaved.
 uint cm_elem_row(uint e) {
+    if (DEVICE_ARCH == VK_ARCH_INTEL_XE1) {
+        // Intel (Mesa ANV): accumulator elements are row-major across the subgroup
+        return (e * WARP + gl_SubgroupInvocationID) / TN;
+    }
     const uint row_half = gl_SubgroupInvocationID / TN;
     return (DEVICE_ARCH == VK_ARCH_AMD_RDNA4) ? (e + row_half * CM_ELEMS) : (row_half + 2u * e);
 }
