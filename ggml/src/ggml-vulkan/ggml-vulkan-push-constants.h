@@ -800,6 +800,18 @@ struct vk_op_depth_mix_push_constants {
     uint32_t w_off;
 };
 
+struct vk_op_rot_fused_push_constants {
+    uint32_t N, D;
+    uint32_t x_off, x_s1, x_s2;
+    uint32_t r_off;
+    uint32_t pro, w_off, has_w;
+    float eps, scale;
+    uint32_t epi, i_off, i64;
+    uint32_t d_off, d_s1;
+    uint32_t g_off, g_s2;
+    uint32_t rows;
+};
+
 struct vk_op_short_conv_push_constants {
     uint32_t C, K, Ts, S;
     uint32_t p_off, p_s1, p_s2;

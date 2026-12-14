@@ -1134,6 +1134,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_l2_norm_clip_f32;
     vk_pipeline pipeline_situ_f32;
     vk_pipeline pipeline_depth_mix_f32;
+    vk_pipeline pipeline_rot_fused_f32, pipeline_rot_fused_f16, pipeline_rot_fused_q8_0;
     vk_pipeline pipeline_short_conv_f32;
     vk_pipeline pipeline_loop_ctrl_down_f32;
     vk_pipeline pipeline_loop_ctrl_up_f32;
@@ -1515,6 +1516,7 @@ struct ggml_backend_vk_context {
     bool fused_l2_norm_clip {};
     bool fused_situ {};
     bool fused_depth_mix {};
+    bool fused_rot {};
     bool fused_short_conv {};
     bool fused_rel_bias {};
     int  fused_loop_ctrl_pre {-1};  // -1: not fused, else the number of copy nodes before the CONCAT (0, 3 or 7)

@@ -5124,6 +5124,89 @@ struct test_short_conv : public test_case {
 
 // the depth mix of Inkling 2 as mix() builds it: states = [stack; rms_norm(cur)], softmax of the scores against Q queries,
 // the weighted sum as [Q, n, T]; shared_norm: the norm of cur also has another use, so it is computed before the mix
+// a KV-cache style rotation MUL_MAT(R, x) by an f32 D x D matrix with what surrounds it in Inkling 2 (the Vulkan ROT fusion):
+// mode 0: K  L2_NORM -> SCALE -> rot -> SET_ROWS; mode 1: V  RMS_NORM -> rot (D-blocks of a head) -> SET_ROWS;
+// mode 2: Q  MUL(clip w) -> L2_NORM -> SCALE -> rot; mode 3: attention output  rot -> MUL(gate)
+struct test_rot_fused : public test_case {
+    const int mode;
+    const int64_t hd, nh, T, D;
+    const ggml_type type_dst;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ROT_FUSED";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR6(mode, hd, nh, T, D, type_dst);
+    }
+
+    test_rot_fused(int mode = 0, int64_t hd = 128, int64_t nh = 8, int64_t T = 1, int64_t D = 128, ggml_type type_dst = GGML_TYPE_Q8_0)
+        : mode(mode), hd(hd), nh(nh), T(T), D(D), type_dst(type_dst) {}
+
+    double max_nmse_err() override {
+        return type_dst == GGML_TYPE_Q8_0 ? 1e-3 : 1e-5;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * R = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, D);
+        ggml_set_name(R, "rot");
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hd, nh, T);
+        ggml_set_name(x, "x");
+        x = ggml_scale(ctx, x, 1.0f); // computed, as in a model
+        ggml_tensor * y = x;
+        if (mode == 0) {
+            y = ggml_scale(ctx, ggml_l2_norm(ctx, x, 1e-6f), 0.5f);
+        } else if (mode == 1) {
+            y = ggml_rms_norm(ctx, x, 1e-6f);
+        } else if (mode == 2) {
+            ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hd, nh, T);
+            y = ggml_scale(ctx, ggml_l2_norm(ctx, ggml_mul(ctx, x, w), 1e-6f), 3.0f);
+        }
+        ggml_tensor * r = ggml_mul_mat(ctx, R, ggml_reshape_3d(ctx, y, D, hd*nh/D, T));
+        r = ggml_reshape_3d(ctx, r, hd, nh, T);
+        if (mode == 3) {
+            ggml_tensor * g = ggml_scale(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hd, nh, T), 1.0f);
+            ggml_tensor * out = ggml_mul(ctx, r, g);
+            ggml_set_name(out, "out");
+            return out;
+        }
+        if (mode == 2) {
+            ggml_set_name(r, "out");
+            return r;
+        }
+        const int64_t n_cells = 16;
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type_dst, hd*nh, n_cells);
+        ggml_set_name(cache, "cache");
+        ggml_tensor * idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, T);
+        ggml_set_name(idx, "idx");
+        ggml_tensor * out = ggml_set_rows(ctx, cache, ggml_view_2d(ctx, r, hd*nh, T, r->nb[2], 0), idx);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::random_device rd;
+        std::default_random_engine rng(rd());
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I64) {
+                std::vector<int64_t> cells(16);
+                for (int i = 0; i < 16; ++i) {
+                    cells[i] = i;
+                }
+                std::shuffle(cells.begin(), cells.end(), rng);
+                ggml_backend_tensor_set(t, cells.data(), 0, ggml_nbytes(t));
+            } else if (t->type == GGML_TYPE_F32 && strcmp(t->name, "rot") == 0) {
+                init_tensor_uniform(t, -0.2f, 0.2f);
+            } else {
+                init_tensor_uniform(t, -3.0f, 3.0f);
+            }
+        }
+    }
+};
+
 struct test_depth_mix : public test_case {
     const int64_t n, B, Q, T;
     const bool    shared_norm;
@@ -13272,6 +13355,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 1, true));
+    for (int64_t T : { 1, 3 }) {
+        for (ggml_type t : { GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_F32 }) {
+            test_cases.emplace_back(new test_rot_fused(0, 128, 8, T, 128, t));
+            test_cases.emplace_back(new test_rot_fused(1, 128, 8, T, 64, t));
+        }
+        test_cases.emplace_back(new test_rot_fused(2, 128, 24, T, 128));
+        test_cases.emplace_back(new test_rot_fused(3, 128, 24, T, 64));
+        test_cases.emplace_back(new test_rot_fused(1, 64, 4, T, 32));
+    }
     // with the next sublayer's norm fused
     for (int tail : {1, 2}) {
         for (int64_t B : {2, 4, 8, 12, 16}) {
