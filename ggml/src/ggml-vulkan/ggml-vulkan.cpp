@@ -10608,6 +10608,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (alchemist_gqa_decode && tuning_params.row_split < tuning_params.block_rows / 2) {
         tuning_params.row_split = tuning_params.block_rows / 2;
     }
+    // Alchemist decode with GQA 3 at long context: a 3-row tile with all rows in one thread. The 4-row tile wastes a row
+    // and its two row groups each load and dequantize the same K/V; the 3-row tile doesn't spill (unlike 4 rows per thread)
+    // and is 12-16% faster above 8K cells. Below that its cross-thread reduction at the end costs more than it saves.
+    if (alchemist_gqa_decode && gqa_ratio == 3 && N == 3 && gqa_tok == 1 && tuning_params.block_rows == 4 && KV > 8192) {
+        tuning_params.block_rows = 3;
+        tuning_params.row_split = 1;
+    }
 
     const uint32_t q_stride = (uint32_t)(nbq1 / ggml_type_size(q->type));
     const uint32_t q_stride_eff = gqa_ratio > 1 ? (uint32_t)(nbq2 / ggml_type_size(q->type)) : q_stride;

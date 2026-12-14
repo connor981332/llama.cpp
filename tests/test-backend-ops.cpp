@@ -11976,12 +11976,14 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
     const bool mask_row;    // query 0 of each stream sees no key
     const bool causal;      // prefix of 0 per query, -inf after, distance bins
     const int64_t n_kv_max; // sparse hint
+    const bool cache_layout; // K/V as permuted views with interleaved heads, like the KV cache
 
     std::vector<int32_t> rows;
     std::vector<int64_t> visible;
 
     std::string vars() override {
-        return VARS_TO_STR14(hs, nh, gqa, kv, nb, n_stream, n_bins, kv_rows, sinks, type_KV, logit_softcap, mask_row, causal, n_kv_max);
+        return VARS_TO_STR14(hs, nh, gqa, kv, nb, n_stream, n_bins, kv_rows, sinks, type_KV, logit_softcap, mask_row, causal, n_kv_max) +
+               (cache_layout ? ",cache_layout=1" : "");
     }
 
     double max_nmse_err() override {
@@ -11990,18 +11992,30 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
 
     test_flash_attn_ext_bias_indexed(int64_t hs = 128, int64_t nh = 2, int64_t gqa = 3, int64_t kv = 768, int64_t nb = 7, int64_t n_stream = 2,
                                      int64_t n_bins = 17, bool kv_rows = false, bool sinks = true, ggml_type type_KV = GGML_TYPE_F16,
-                                     float logit_softcap = 0.0f, bool mask_row = false, bool causal = false, int64_t n_kv_max = 0)
+                                     float logit_softcap = 0.0f, bool mask_row = false, bool causal = false, int64_t n_kv_max = 0,
+                                     bool cache_layout = false)
         : hs(hs), nh(nh), gqa(gqa), kv(kv), nb(nb), n_stream(n_stream), n_bins(n_bins), kv_rows(kv_rows), sinks(sinks), type_KV(type_KV),
-          logit_softcap(logit_softcap), mask_row(mask_row), causal(causal), n_kv_max(n_kv_max) {}
+          logit_softcap(logit_softcap), mask_row(mask_row), causal(causal), n_kv_max(n_kv_max), cache_layout(cache_layout) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_stream);
         ggml_set_name(q, "q");
 
-        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_KV, hs, kv_rows ? 2*kv : kv, nh, kv_rows ? 1 : n_stream);
-        ggml_tensor * v = ggml_new_tensor_4d(ctx, type_KV, hs, kv_rows ? 2*kv : kv, nh, kv_rows ? 1 : n_stream);
-        ggml_set_name(k, "k");
-        ggml_set_name(v, "v");
+        ggml_tensor * k;
+        ggml_tensor * v;
+        if (cache_layout && !kv_rows) {
+            k = ggml_new_tensor_4d(ctx, type_KV, hs, nh, kv, n_stream);
+            v = ggml_new_tensor_4d(ctx, type_KV, hs, nh, kv, n_stream);
+            ggml_set_name(k, "k");
+            ggml_set_name(v, "v");
+            k = ggml_permute(ctx, k, 0, 2, 1, 3);
+            v = ggml_permute(ctx, v, 0, 2, 1, 3);
+        } else {
+            k = ggml_new_tensor_4d(ctx, type_KV, hs, kv_rows ? 2*kv : kv, nh, kv_rows ? 1 : n_stream);
+            v = ggml_new_tensor_4d(ctx, type_KV, hs, kv_rows ? 2*kv : kv, nh, kv_rows ? 1 : n_stream);
+            ggml_set_name(k, "k");
+            ggml_set_name(v, "v");
+        }
 
         ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, n_stream);
         ggml_set_name(m, "m");
@@ -17243,6 +17257,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_flash_attn_ext_bias_indexed( 64, 2, 3, 768,  7, 2,   17, kv_rows, false));
         test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 512, 65, 1, 1025, kv_rows));
+        if (!kv_rows) {
+            // one-token decode with the KV cache's interleaved-head layout
+            for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+                for (int64_t kv : {256, 1100, 4096}) {
+                    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, kv, 1, 1, 1025, false, true, type, 0.0f, false, true, 0, true));
+                }
+            }
+        }
         test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 768, 1, 1, 17, kv_rows, true, GGML_TYPE_F8_E4M3));
         for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
             test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 768, 1, 1, 17, kv_rows, true, type));
@@ -18457,6 +18479,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         for (int64_t nq : {1, 2, 4, 8, 16, 32, 64}) {
             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, nq, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
         }
+    }
+
+    // Inkling 2 decode attention: 8 KV heads, GQA 3, 1025 relative-position bins, sinks, q8_0 cache.
+    // 1536 cells is the sliding-window cache, the others the global layers at depth.
+    for (int64_t kv : {1536, 4096, 8192, 12288, 16384, 32768, 65536}) {
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, kv, 1, 1, 1025, false, true, GGML_TYPE_Q8_0, 0.0f, false, true, 0, true));
     }
 
     // Sliding-window and dense causal masks at the same decode shapes, without the sparse hint.
