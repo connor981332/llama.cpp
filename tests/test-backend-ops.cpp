@@ -5159,6 +5159,7 @@ struct test_depth_mix : public test_case {
     const bool    shared_norm;
     const int64_t cur_pad;
     const int64_t cur_off;
+    const int     tail; // the next sublayer's norm on the output (Q = 1): 1: RESHAPE -> RMS_NORM -> MUL(w), 2: VIEW -> CONT first
 
     std::vector<ggml_tensor *> verify;
 
@@ -5171,12 +5172,12 @@ struct test_depth_mix : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR7(n, B, Q, T, shared_norm, cur_pad, cur_off);
+        return VARS_TO_STR8(n, B, Q, T, shared_norm, cur_pad, cur_off, tail);
     }
 
     test_depth_mix(int64_t n = 2304, int64_t B = 8, int64_t Q = 1, int64_t T = 1, bool shared_norm = false, int64_t cur_pad = 0,
-                    int64_t cur_off = 0)
-        : n(n), B(B), Q(Q), T(T), shared_norm(shared_norm), cur_pad(cur_pad), cur_off(cur_off) {}
+                    int64_t cur_off = 0, int tail = 0)
+        : n(n), B(B), Q(Q), T(T), shared_norm(shared_norm), cur_pad(cur_pad), cur_off(cur_off), tail(tail) {}
 
     double max_nmse_err() override {
         return 5e-4;
@@ -5208,8 +5209,20 @@ struct test_depth_mix : public test_case {
         ggml_tensor * scores  = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, states, queries), nullptr, 1.0f/sqrtf((float) n), 0.0f);
         ggml_tensor * out     = ggml_mul_mat(ctx, scores, ggml_cont(ctx, ggml_transpose(ctx, states)));
         ggml_set_name(out, "out");
-        verify.push_back(out);
-        return out;
+        if (tail == 0) {
+            verify.push_back(out);
+            return out;
+        }
+        ggml_tensor * x = out;
+        if (tail == 2) {
+            x = ggml_cont(ctx, ggml_view_3d(ctx, out, out->ne[0], out->ne[1], out->ne[2], out->nb[1], out->nb[2], 0));
+        }
+        x = ggml_reshape_2d(ctx, x, n, T);
+        ggml_tensor * w   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+        ggml_tensor * res = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-5f), w);
+        ggml_set_name(res, "out_norm");
+        verify.push_back(res);
+        return res;
     }
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -13802,6 +13815,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 1, true));
+    // with the next sublayer's norm fused
+    for (int tail : {1, 2}) {
+        for (int64_t B : {2, 4, 8}) {
+            test_cases.emplace_back(new test_depth_mix(2304, B, 1, 1, false, 0, 0, tail));
+        }
+        test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 1, true, 0, 0, tail));
+        test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 3, false, 0, 0, tail));
+        test_cases.emplace_back(new test_depth_mix(100, 2, 1, 1, false, 0, 0, tail));
+        test_cases.emplace_back(new test_depth_mix(3000, 3, 1, 2, false, 0, 0, tail));
+    }
     // rows of cur that are not 16 byte aligned
     test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 3, false, 1));
     // rows of cur that are 16 byte apart but start 4 bytes off a 16 byte boundary: the scalar fallback on the base address
@@ -15542,6 +15565,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
+    // q8_0 mat-vec with few rows and 1-4 tokens (Qwen4 hyper-connection and shared-expert shapes, MTP verification)
+    for (int n : {1, 2, 3, 4}) {
+        for (int64_t m : {64, 260, 512, 1024}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, m == 260 ? 8192 : 2048, {1, 1}, {1, 1}));
+        }
+    }
 
     // few src1 rows (speculative verify): odd m, a single K block, long K, every tile width, broadcast batches
     for (int64_t n : {2, 3, 5, 8, 9, 13, 16}) {
@@ -18027,6 +18056,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // Qwen4 hyper-connection projections (q8_0, 8192 -> 260) and a dense 2048 -> 12288 for comparison:
+    // one token (decode) and 2-4 tokens (MTP draft verification)
+    for (int n : {1, 2, 3, 4}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 260, n, 8192, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, n, 2048, {1, 1}, {1, 1}));
+        // shared-expert gate/up (2048 -> 512), SSM beta/alpha (2048 -> 64), Inkling-like 2304 -> 1024
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 512, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 64, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1024, n, 2304, {1, 1}, {1, 1}));
+    }
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
