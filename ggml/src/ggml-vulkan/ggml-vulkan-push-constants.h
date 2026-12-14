@@ -833,6 +833,7 @@ struct vk_op_short_conv_push_constants {
     uint32_t x_off, w_off, r_off, has_res, d_off;
     uint32_t st_off, st_s;
     float scale, bias;
+    uint32_t t_off, t_ch, t_s; // input-dependent taps: offset, channels per head (0 = none), stride per token
 };
 
 struct vk_op_loop_ctrl_down_push_constants {

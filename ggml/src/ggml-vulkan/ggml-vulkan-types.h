@@ -626,6 +626,19 @@ static constexpr std::initializer_list<ggml_op> short_conv_res_pattern     { GGM
                                                                              GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_SCALE, GGML_OP_ADD };
 static constexpr std::initializer_list<ggml_op> short_conv_pattern         { GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV,
                                                                              GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_SCALE };
+// with input-dependent taps (K = 4, Inkling 2's global-layer K and V): per lag VIEW(x) -> TRANSPOSE -> CONT -> RESHAPE,
+// [RESHAPE(taps) at lag 0], VIEW(taps) -> MUL -> RESHAPE -> ADD, before the ADD(cur) -> SCALE
+static constexpr std::initializer_list<ggml_op> short_conv_taps_pattern    { GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV,
+                                                                             GGML_OP_RESHAPE,
+                                                                             GGML_OP_VIEW, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_RESHAPE, GGML_OP_RESHAPE,
+                                                                             GGML_OP_VIEW, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_ADD,
+                                                                             GGML_OP_VIEW, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_RESHAPE,
+                                                                             GGML_OP_VIEW, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_ADD,
+                                                                             GGML_OP_VIEW, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_RESHAPE,
+                                                                             GGML_OP_VIEW, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_ADD,
+                                                                             GGML_OP_VIEW, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_RESHAPE,
+                                                                             GGML_OP_VIEW, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_ADD,
+                                                                             GGML_OP_ADD, GGML_OP_SCALE };
 
 // loop controller (Inkling 2): CONCAT(cur, msg) -> RMS_NORM -> RESHAPE -> MUL_MAT(down) -> MUL_MAT(forget) -> TANH -> MUL(cur) -> SUB,
 // MUL_MAT(gain) -> TANH -> MUL(msg) -> ADD; optionally after CONT -> RESHAPE -> RESHAPE copies of msg, or of cur and msg (with a VIEW)
@@ -1525,7 +1538,7 @@ struct ggml_backend_vk_context {
     // Bitmask of which fused ops need to write an intermediate value to memory.
     // Bit 'i' means nodes[start_of_fusion + i] writes to memory.
     // If there's no fusion, bit 0 is still set.
-    int fused_ops_write_mask {};
+    uint64_t fused_ops_write_mask {}; // one bit per fused node (the short conv with taps fuses 41)
     topk_moe_mode fused_topk_moe_mode {};
     bool fused_topk_moe_scale {};
     // QSA indexer gather+add+top_k fused into one radix-select
