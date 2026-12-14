@@ -13817,9 +13817,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 1, true));
     // with the next sublayer's norm fused
     for (int tail : {1, 2}) {
-        for (int64_t B : {2, 4, 8}) {
+        for (int64_t B : {2, 4, 8, 12, 16}) {
             test_cases.emplace_back(new test_depth_mix(2304, B, 1, 1, false, 0, 0, tail));
         }
+        test_cases.emplace_back(new test_depth_mix(257, 16, 1, 1, false, 0, 0, tail));
+        test_cases.emplace_back(new test_depth_mix(1001, 7, 1, 4, true, 0, 0, tail));
+        // more than 4 elements per thread: the tail recomputes the rest
+        test_cases.emplace_back(new test_depth_mix(5000, 3, 1, 1, false, 0, 0, tail));
         test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 1, true, 0, 0, tail));
         test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 3, false, 0, 0, tail));
         test_cases.emplace_back(new test_depth_mix(100, 2, 1, 1, false, 0, 0, tail));

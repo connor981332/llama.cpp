@@ -14,6 +14,7 @@
 #define BLOCK_SIZE 1024
 #define MAX_ROWS 16
 #define NACC (MAX_ROWS + 2)
+#define TAIL_REGS 4
 
 layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
 
@@ -137,9 +138,14 @@ void main() {
         return;
     }
 
-    // fused norm tail (one query): the mixed vector's sum of squares, then the mix again, normalized and weighted
+    // fused norm tail (one query): the mixed vector's sum of squares, then the mix again, normalized and weighted;
+    // the first TAIL_REGS elements of each thread stay in registers for the second pass
     float ss = 0.0f;
-    for (uint i = tid; i < p.n; i += BLOCK_SIZE) {
+    float keep[TAIL_REGS];
+    [[unroll]] for (uint k = 0; k < TAIL_REGS; ++k) {
+        keep[k] = 0.0f;
+    }
+    for (uint i = tid, k = 0; i < p.n; i += BLOCK_SIZE, ++k) {
         float o = p_cur * data_c[cb + i];
         [[unroll]] for (uint r = 0; r < MAX_ROWS; ++r) {
             if (r < p.B) {
@@ -147,6 +153,11 @@ void main() {
             }
         }
         ss += o * o;
+        [[unroll]] for (uint j = 0; j < TAIL_REGS; ++j) {
+            if (j == k) {
+                keep[j] = o;
+            }
+        }
     }
     ss = subgroupAdd(ss);
     if (subgroupElect()) {
@@ -165,11 +176,21 @@ void main() {
     }
     barrier();
     const float rs = inversesqrt(tot_tail / float(p.n) + p.tail_eps);
-    for (uint i = tid; i < p.n; i += BLOCK_SIZE) {
-        float o = p_cur * data_c[cb + i];
-        [[unroll]] for (uint r = 0; r < MAX_ROWS; ++r) {
-            if (r < p.B) {
-                o += w[r] * data_s[sb + r*p.s_s1 + i];
+    for (uint i = tid, k = 0; i < p.n; i += BLOCK_SIZE, ++k) {
+        float o;
+        if (k < TAIL_REGS) {
+            o = keep[0];
+            [[unroll]] for (uint j = 1; j < TAIL_REGS; ++j) {
+                if (j == k) {
+                    o = keep[j];
+                }
+            }
+        } else {
+            o = p_cur * data_c[cb + i];
+            [[unroll]] for (uint r = 0; r < MAX_ROWS; ++r) {
+                if (r < p.B) {
+                    o += w[r] * data_s[sb + r*p.s_s1 + i];
+                }
             }
         }
         data_d[p.d_off + t*p.n + i] = o * rs * data_w[p.w_off + i];
