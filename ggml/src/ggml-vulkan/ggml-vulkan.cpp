@@ -15453,6 +15453,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
                 const int mode = ((const int32_t *) n->op_params)[2];
                 std::cerr << " rope mode: " << mode;
             }
+            if (getenv("GGML_VK_SYNC_LOGGER_SRCS")) { // node and source (base tensor) addresses, shape: scripts/vk_sync_levels.py
+                std::cerr << " @" << (const void *) n << " [" << n->ne[0] << "," << n->ne[1] << "," << n->ne[2] << "]";
+                for (int j = 0; j < GGML_MAX_SRC; ++j) if (n->src[j]) { const ggml_tensor * b = n->src[j]; while (b->view_src) b = b->view_src; std::cerr << " s" << j << "=" << (const void *) b << ":" << b->name; }
+                { const ggml_tensor * b = n; while (b->view_src) b = b->view_src; std::cerr << " base=" << (const void *) b; }
+            }
             std::cerr << std::endl;
         }
     }
@@ -18077,6 +18082,14 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 
+    if (getenv("GGML_VK_DUMP_GRAPH")) { // debug: every node in order, with sources and types
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const ggml_tensor * n = cgraph->nodes[i];
+            std::cerr << "G " << i << " " << ggml_op_name(n->op) << " " << n->name << " [" << n->ne[0] << "," << n->ne[1] << "," << n->ne[2] << "] " << ggml_type_name(n->type);
+            for (int j = 0; j < GGML_MAX_SRC; ++j) if (n->src[j]) std::cerr << " s" << j << "=" << n->src[j]->name << "(" << ggml_op_name(n->src[j]->op) << "," << ggml_type_name(n->src[j]->type) << ")";
+            std::cerr << std::endl;
+        }
+    }
     ctx->device->diag_cgraph = nullptr;
     ctx->device->diag_prev_start = -1;
     ctx->device->diag_prev_end = -1;
