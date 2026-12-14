@@ -795,6 +795,9 @@ struct vk_op_depth_mix_push_constants {
     uint32_t norm_cur;
     float eps;
     float scale;
+    uint32_t tail;     // 1: dst = rms_norm(mix) * w (one query), the next sublayer's norm fused
+    float tail_eps;
+    uint32_t w_off;
 };
 
 struct vk_op_short_conv_push_constants {

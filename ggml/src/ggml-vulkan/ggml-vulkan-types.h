@@ -609,6 +609,23 @@ static constexpr std::initializer_list<ggml_op> depth_mix_norm_rep_pattern { GGM
                                                                              GGML_OP_SOFT_MAX, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_MUL_MAT };
 static constexpr std::initializer_list<ggml_op> depth_mix_rep_pattern      { GGML_OP_CONCAT, GGML_OP_REPEAT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX,
                                                                              GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_MUL_MAT };
+// depth mix followed by the next sublayer's norm: [VIEW -> CONT ->] RESHAPE -> RMS_NORM -> MUL(weight), fused into the depth mix
+static constexpr std::initializer_list<ggml_op> depth_mix_norm_rep_tail_vc_pattern { GGML_OP_RMS_NORM, GGML_OP_CONCAT, GGML_OP_REPEAT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_MUL_MAT,
+    GGML_OP_VIEW, GGML_OP_CONT, GGML_OP_RESHAPE, GGML_OP_RMS_NORM, GGML_OP_MUL };
+static constexpr std::initializer_list<ggml_op> depth_mix_norm_rep_tail_r_pattern { GGML_OP_RMS_NORM, GGML_OP_CONCAT, GGML_OP_REPEAT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_MUL_MAT,
+    GGML_OP_RESHAPE, GGML_OP_RMS_NORM, GGML_OP_MUL };
+static constexpr std::initializer_list<ggml_op> depth_mix_norm_tail_vc_pattern { GGML_OP_RMS_NORM, GGML_OP_CONCAT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_MUL_MAT,
+    GGML_OP_VIEW, GGML_OP_CONT, GGML_OP_RESHAPE, GGML_OP_RMS_NORM, GGML_OP_MUL };
+static constexpr std::initializer_list<ggml_op> depth_mix_norm_tail_r_pattern { GGML_OP_RMS_NORM, GGML_OP_CONCAT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_MUL_MAT,
+    GGML_OP_RESHAPE, GGML_OP_RMS_NORM, GGML_OP_MUL };
+static constexpr std::initializer_list<ggml_op> depth_mix_rep_tail_vc_pattern { GGML_OP_CONCAT, GGML_OP_REPEAT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_MUL_MAT,
+    GGML_OP_VIEW, GGML_OP_CONT, GGML_OP_RESHAPE, GGML_OP_RMS_NORM, GGML_OP_MUL };
+static constexpr std::initializer_list<ggml_op> depth_mix_rep_tail_r_pattern { GGML_OP_CONCAT, GGML_OP_REPEAT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_MUL_MAT,
+    GGML_OP_RESHAPE, GGML_OP_RMS_NORM, GGML_OP_MUL };
+static constexpr std::initializer_list<ggml_op> depth_mix_tail_vc_pattern { GGML_OP_CONCAT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_MUL_MAT,
+    GGML_OP_VIEW, GGML_OP_CONT, GGML_OP_RESHAPE, GGML_OP_RMS_NORM, GGML_OP_MUL };
+static constexpr std::initializer_list<ggml_op> depth_mix_tail_r_pattern { GGML_OP_CONCAT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_MUL_MAT,
+    GGML_OP_RESHAPE, GGML_OP_RMS_NORM, GGML_OP_MUL };
 
 // short conv (Inkling 2), no rollback slots, no input-dependent taps:
 // CONCAT(past, cur^T) -> VIEW(tail), VIEW(cell), CPY (state store), SSM_CONV -> RESHAPE -> ADD(cur) -> SCALE [-> ADD(residual)]
