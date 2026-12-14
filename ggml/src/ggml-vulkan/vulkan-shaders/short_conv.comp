@@ -1,9 +1,9 @@
 #version 450
 
-// Fused causal short conv (Inkling 2), the case without rollback slots and without input-dependent taps
+// Fused causal short conv (Inkling 2), the case without rollback slots, with or without input-dependent taps
 // (a subset of the CUDA fusion, #33060):
 //   x = [past (K-1 columns); cur^T (Ts columns)] per channel and sequence
-//   y[t] = sum_j w[j, c] * x[t + j]
+//   y[t] = sum_j w[j, c] * x[t + j]  (+ sum_lag tap[lag, head(c), t] * x[t + K - 1 - lag] with taps)
 //   dst[c, t] = scale * (cur[c, t] + y[t]) + bias (+ res[c, t])
 //   the last K-1 columns of x are stored to the conv state (cell) of each sequence
 // One thread per (channel, token, sequence). The host only fuses in place (cur == dst, past == cell) when Ts == 1,
@@ -23,6 +23,7 @@ layout (binding = 2) readonly  buffer W {float data_w[];};
 layout (binding = 3) readonly  buffer R {float data_r[];};
 layout (binding = 4)           buffer D {float data_d[];};
 layout (binding = 5)           buffer St {float data_st[];};
+layout (binding = 6) readonly  buffer T {float data_t[];};
 
 layout (push_constant) uniform parameter {
     uint C;
@@ -41,6 +42,9 @@ layout (push_constant) uniform parameter {
     uint st_s;
     float scale;
     float bias;
+    uint t_off;
+    uint t_ch;
+    uint t_s;
 } p;
 
 void main() {
@@ -66,6 +70,16 @@ void main() {
     [[unroll]] for (uint j = 0; j < MAX_K; ++j) {
         if (j < p.K) {
             y += data_w[p.w_off + c*p.K + j] * win[j];
+        }
+    }
+
+    // input-dependent taps: one per lag and head, per token
+    if (p.t_ch != 0) {
+        const uint tb = p.t_off + (s*p.Ts + t)*p.t_s + (c / p.t_ch)*p.K;
+        [[unroll]] for (uint j = 0; j < MAX_K; ++j) {
+            if (j < p.K) {
+                y += data_t[tb + K1 - j] * win[j]; // lag K1 - j
+            }
         }
     }
 
