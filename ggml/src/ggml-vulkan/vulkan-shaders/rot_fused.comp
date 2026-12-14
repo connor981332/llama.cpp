@@ -1,0 +1,158 @@
+#version 450
+
+// A small rotation (MUL_MAT by an f32 D x D matrix, e.g. the KV-cache Hadamard rotations) fused with what surrounds it:
+//   prologue (per row of N elements): none | RMS_NORM | [MUL(w) ->] L2_NORM -> SCALE [-> MUL(tau)]
+//   rotation: each D-block of the row, y = R x  (y[i] = sum_k R[i*D + k] * x[k], as MUL_MAT(R, x))
+//   epilogue: store | MUL(y, g) | SET_ROWS into row idx[t] of the destination (f32, f16 or q8_0)
+// One workgroup per (row, token). Rows of a token are consecutive in the output (and in the SET_ROWS source row).
+
+#include "types.glsl"
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+#define BLOCK_SIZE 128
+
+layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly  buffer X {float data_x[];};
+layout (binding = 1) readonly  buffer R {float data_r[];};
+layout (binding = 1) readonly  buffer R4 {vec4 data_r4[];};
+layout (binding = 2) readonly  buffer W {float data_w[];};
+layout (binding = 3) readonly  buffer I {uint data_i[];};
+#if defined(DATA_A_Q8_0) || defined(DATA_A_F16)
+layout (binding = 4) writeonly buffer D {A_TYPE data_d[];};
+#else
+layout (binding = 4) writeonly buffer D {float data_d[];};
+#endif
+layout (binding = 5) readonly  buffer G {float data_g[];};
+
+layout (push_constant) uniform parameter {
+    uint N;        // row length (<= BLOCK_SIZE), a multiple of D
+    uint D;        // rotation size
+    uint x_off;
+    uint x_s1;     // row stride of x
+    uint x_s2;     // token stride of x
+    uint r_off;
+    uint pro;      // 0 none, 1 rms_norm, 2 l2_norm -> scale
+    uint w_off;    // MUL weight before the L2 norm (one row of N), or none
+    uint has_w;
+    float eps;
+    float scale;   // SCALE after the L2 norm, times tau
+    uint epi;      // 0 store, 1 mul by g, 2 set_rows
+    uint i_off;    // SET_ROWS: row indices (i64 when i64 != 0)
+    uint i64;
+    uint d_off;    // destination offset (elements; q8_0: blocks)
+    uint d_s1;     // SET_ROWS: destination row stride (elements; q8_0: blocks); store/mul: token stride (elements)
+    uint g_off;
+    uint g_s2;     // token stride of g
+    uint rows;     // rows per token
+} p;
+
+shared float xs[BLOCK_SIZE];
+shared float red[BLOCK_SIZE];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint t   = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x;
+    const bool act = tid < p.N;
+
+    float v = act ? data_x[p.x_off + t*p.x_s2 + row*p.x_s1 + tid] : 0.0f;
+
+    if (p.pro != 0) {
+        if (p.has_w != 0 && act) {
+            v *= data_w[p.w_off + (t*p.rows + row)*p.N + tid];
+        }
+        // per subgroup, then over the subgroups (indexed by gl_SubgroupID: any subgroup size)
+        const float ps = subgroupAdd(v * v);
+        if (subgroupElect()) {
+            red[gl_SubgroupID] = ps;
+        }
+        barrier();
+        float sum = 0.0f;
+        for (uint j = 0; j < gl_NumSubgroups; ++j) {
+            sum += red[j];
+        }
+        if (p.pro == 1) {
+            v *= inversesqrt(sum / float(p.N) + p.eps);
+        } else {
+            v *= p.scale / max(sqrt(sum), p.eps);
+        }
+    }
+    xs[tid] = v;
+    barrier();
+
+    float y = 0.0f;
+    if (act) {
+        const uint b = tid / p.D;
+        const uint i = tid - b*p.D;
+        const uint rb = p.r_off + i*p.D;
+        const uint xb = b*p.D;
+        vec4 acc = vec4(0.0f);
+        for (uint k = 0; k < p.D; k += 4) {
+            acc += vec4(data_r[rb + k], data_r[rb + k + 1], data_r[rb + k + 2], data_r[rb + k + 3]) *
+                   vec4(xs[xb + k], xs[xb + k + 1], xs[xb + k + 2], xs[xb + k + 3]);
+        }
+        y = acc.x + acc.y + acc.z + acc.w;
+    }
+
+    const uint e = row*p.N + tid; // element within the token's output row
+
+#if !defined(DATA_A_Q8_0) && !defined(DATA_A_F16)
+    if (p.epi != 2) {
+        if (act) {
+            if (p.epi == 1) {
+                y *= data_g[p.g_off + t*p.g_s2 + e];
+            }
+            data_d[p.d_off + t*p.d_s1 + e] = y;
+        }
+        return;
+    }
+#endif
+
+    const uint dr = p.i64 != 0 ? data_i[p.i_off + 2*t] : data_i[p.i_off + t];
+#if defined(DATA_A_Q8_0)
+    // q8_0: each thread quantizes its own element. The block's absmax: per subgroup, then over the subgroups that cover
+    // the block (blocks start at multiples of 32); a subgroup wider than a block reduces in shared memory instead.
+    float amax = 0.0f;
+    if (gl_SubgroupSize <= QUANT_K_Q8_0) {
+        const float am = subgroupMax(abs(y));
+        if (subgroupElect()) {
+            red[gl_SubgroupID] = am;
+        }
+        barrier();
+        const uint spb = QUANT_K_Q8_0 / gl_SubgroupSize;
+        const uint s0  = (tid / QUANT_K_Q8_0) * spb;
+        for (uint j = 0; j < spb; ++j) {
+            amax = max(amax, red[s0 + j]);
+        }
+    } else {
+        barrier();
+        xs[tid] = abs(y);
+        barrier();
+        const uint b0 = (tid / QUANT_K_Q8_0) * QUANT_K_Q8_0;
+        for (uint j = 0; j < QUANT_K_Q8_0; ++j) {
+            amax = max(amax, xs[b0 + j]);
+        }
+    }
+    if (act) {
+        const float d  = amax / 127.0f;
+        const float id = d != 0.0f ? 1.0f / d : 0.0f;
+        const uint db = p.d_off + dr*p.d_s1 + e / QUANT_K_Q8_0;
+        if (tid % QUANT_K_Q8_0 == 0) {
+            data_d[db].d = float16_t(d);
+        }
+        data_d[db].qs[tid % QUANT_K_Q8_0] = int8_t(round(y * id));
+    }
+#else
+    if (act) {
+#if defined(DATA_A_F16)
+        data_d[p.d_off + dr*p.d_s1 + e] = float16_t(y);
+#else
+        data_d[p.d_off + dr*p.d_s1 + e] = y;
+#endif
+    }
+#endif
+}
