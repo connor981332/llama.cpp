@@ -4482,7 +4482,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     // Preserve coverage of the fork's legacy MUL_MAT depth-mix fusion separately
     // from upstream's OUT_PROD-based model graph.
     for (int tail : {1, 2}) {
-        for (int64_t B : {2, 4, 8}) test_cases.emplace_back(new test_depth_mix_legacy(2304, B, 1, 1, false, 0, 0, tail));
+        for (int64_t B : {2, 4, 8, 12, 16}) test_cases.emplace_back(new test_depth_mix_legacy(2304, B, 1, 1, false, 0, 0, tail));
+        test_cases.emplace_back(new test_depth_mix_legacy(257, 16, 1, 1, false, 0, 0, tail));
+        test_cases.emplace_back(new test_depth_mix_legacy(1001, 7, 1, 4, true, 0, 0, tail));
+        test_cases.emplace_back(new test_depth_mix_legacy(5000, 3, 1, 1, false, 0, 0, tail));
         test_cases.emplace_back(new test_depth_mix_legacy(2304, 4, 1, 1, true, 0, 0, tail));
         test_cases.emplace_back(new test_depth_mix_legacy(2304, 4, 1, 3, false, 0, 0, tail));
         test_cases.emplace_back(new test_depth_mix_legacy(100, 2, 1, 1, false, 0, 0, tail));
