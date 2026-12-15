@@ -4747,6 +4747,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const bool full_sg = device->subgroup_require_full_support && device->subgroup_size_control;
         ggml_vk_create_pipeline(device, device->pipeline_depth_mix_f32, "depth_mix_f32", depth_mix_f32_len, depth_mix_f32_data, "main", 5, sizeof(vk_op_depth_mix_push_constants), {1, 1, 1}, {}, 1, false, full_sg, full_sg ? (ggml_vk_alchemist_sg16(device) ? 16 : device->subgroup_size) : 0);
     }
+    // Lean one-token q8_0 mat-vec on Alchemist: 64 threads in full subgroups of 16, 4 rows per workgroup. Inkling's
+    // dense shapes from VRAM (standalone benchmark): m = 1024 k = 2304 14.9 -> 9.4 us, m = 384 9.4 -> 7.0 (dequant
+    // shader before), m = 3072 / 2304 23.5 / 24.4 -> 22.4 / 22.5 (MMVQ before, plus its q8_1 quantize dispatch).
+    if (ggml_vk_alchemist_sg16(device) && device->subgroup_arithmetic && device->subgroup_require_full_support) {
+        for (uint32_t i = 0; i < mul_mat_vec_max_cols; ++i) {
+            ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_q8_0_lean_f32[i], "mul_mat_vec_q8_0_lean_f32_f32", mul_mat_vec_q8_0_lean_f32_f32_len, mul_mat_vec_q8_0_lean_f32_f32_data, "main", 5, sizeof(vk_mat_vec_push_constants), {4, 1, 1}, {64, 4, i+1}, 1, true, true, 16);
+        }
+    }
     if (device->subgroup_arithmetic) {
         const bool rot_sg = device->subgroup_require_full_support && device->subgroup_size_control;
         ggml_vk_create_pipeline(device, device->pipeline_rot_fused_f32,  "rot_fused_f32",  rot_fused_f32_len,  rot_fused_f32_data,  "main", 6, sizeof(vk_op_rot_fused_push_constants), {1, 1, 1}, {}, 1, false, rot_sg, rot_sg ? (ggml_vk_alchemist_sg16(device) ? 16 : device->subgroup_size) : 0);
@@ -7006,6 +7014,11 @@ vk_pipeline ggml_vk_get_to_fp16(ggml_backend_vk_context * ctx, ggml_type type) {
     return ctx->device->pipeline_dequant[type];
 }
 
+// Lean one-token q8_0 mat-vec (Alchemist): Inkling tg128 +4.2% (+2.3% at 16K), Qwen4 +3.0% (+4.8% at 16K), prompts level
+static bool ggml_vk_q8_0_lean(const vk_device & device) {
+    return device->pipeline_mul_mat_vec_q8_0_lean_f32[0] != nullptr;
+}
+
 static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * ctx, ggml_type a_type, ggml_type b_type, uint32_t num_cols, uint32_t m, uint32_t k) {
     VK_LOG_DEBUG("ggml_vk_get_dequantize_mul_mat_vec()");
     GGML_ASSERT(b_type == GGML_TYPE_F32 || b_type == GGML_TYPE_F16 || b_type == GGML_TYPE_Q8_1);
@@ -7091,6 +7104,10 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
             dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
         }
         return ctx->device->pipeline_dequant_mul_mat_vec_q8_1_f32[dmmv_wg][a_type][num_cols-1];
+    }
+
+    if (a_type == GGML_TYPE_Q8_0 && b_type == GGML_TYPE_F32 && num_cols == 1 && ggml_vk_q8_0_lean(ctx->device)) {
+        return ctx->device->pipeline_mul_mat_vec_q8_0_lean_f32[0];
     }
 
     return b_type == GGML_TYPE_F32 ? ctx->device->pipeline_dequant_mul_mat_vec_f32_f32[dmmv_wg][a_type][num_cols-1] : ctx->device->pipeline_dequant_mul_mat_vec_f16_f32[dmmv_wg][a_type][num_cols-1];
@@ -8572,8 +8589,10 @@ vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_t
     // Alchemist: for a one-token q8_0 mat-vec with few rows, the dequant shader with four-subgroup workgroups is faster
     // than MMVQ, which runs one subgroup per workgroup on Intel (m = 260, k = 8192: 26.4 vs 10.9 us; m = 1024,
     // k = 2304: 9.8 vs 7.7). K-quants at these shapes stay faster with MMVQ.
+    // With the lean q8_0 shader this holds for all m (m = 3072, k = 2304: 22.4 vs 23.5 us, and no quantize dispatch).
     const bool alchemist_small_q8 = !indexed && ggml_vk_intel_alchemist(ctx->device) && a->type == GGML_TYPE_Q8_0 &&
-                                    b->ne[1] == 1 && b->ne[2] * b->ne[3] == 1 && a->ne[1] <= 1024;
+                                    b->ne[1] == 1 && b->ne[2] * b->ne[3] == 1 &&
+                                    (a->ne[1] <= 1024 || (b->type == GGML_TYPE_F32 && ggml_vk_q8_0_lean(ctx->device)));
     if (!alchemist_small_q8 && ctx->device->integer_dot_signed && b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) &&
         ggml_vk_dim01_contiguous(b) && (b->ne[1] * b->ne[0]) % 4 == 0 && (swap_inputs || ggml_vk_src1_prec_allows_q8(dst)) &&
         ggml_vk_should_use_mmvq(ctx->device, a->ne[1], b->ne[indexed ? 2 : 1], b->ne[0], a->type)) {

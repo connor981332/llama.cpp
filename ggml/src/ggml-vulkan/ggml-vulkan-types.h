@@ -1156,6 +1156,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_situ_f32;
     vk_pipeline pipeline_depth_mix_f32;
     vk_pipeline pipeline_rot_fused_f32, pipeline_rot_fused_f16, pipeline_rot_fused_q8_0;
+    // lean one-token q8_0 mat-vec (Intel Alchemist), replaces the dequant shader and MMVQ for n = 1
+    vk_pipeline pipeline_mul_mat_vec_q8_0_lean_f32[mul_mat_vec_max_cols] = {};
     vk_pipeline pipeline_short_conv_f32;
     vk_pipeline pipeline_loop_ctrl_down_f32;
     vk_pipeline pipeline_loop_ctrl_up_f32;
