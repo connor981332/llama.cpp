@@ -6,6 +6,13 @@
 
 #if defined(DATA_A_NVFP4)
 #define NVFP4_PACKED32_LOADS
+#if !defined(USE_OCP_FP4)
+// Decode the E2M1 values and UE4M3 scales with a few ALU ops instead of the shared-memory tables (set on Intel
+// Alchemist). Drops the per-workgroup table fill and its barrier, and one shared-memory load per value.
+// Exact only where fp16 denormals are kept (ANV can't flush them: shaderDenormFlushToZeroFloat16 = false).
+layout (constant_id = 3) const bool NVFP4_ALU_DECODE = false;
+#define NVFP4_ALU_DECODE_SC
+#endif
 #endif
 #include "dequant_funcs.glsl"
 
@@ -261,6 +268,9 @@ void main() {
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
 
 #ifdef NEEDS_INIT_IQ_SHMEM
+#ifdef NVFP4_ALU_DECODE_SC
+    if (!NVFP4_ALU_DECODE)
+#endif
     init_iq_shmem(gl_WorkGroupSize);
 #endif
 
