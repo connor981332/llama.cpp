@@ -541,6 +541,20 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     // iqs is a multiple of 4: the four values are one nibble of each byte of one 32-bit word, so load the word
     // once instead of four single bytes (byte loads are slow on Intel: MUL_MAT_ID decode 89 -> 74 us on an A770)
     const uint sub = iqs >> 4;
+#ifdef NVFP4_ALU_DECODE_SC
+    if (NVFP4_ALU_DECODE) {
+        // Placed in fp16 bits, an E2M1 nibble s.e.m reads as 2^-14 times its value ((n & 7) << 9 for e and m, sign
+        // bit 3 -> 15; e = 0 lands on fp16 subnormals, exact as long as fp16 denormals are kept), and a UE4M3 scale
+        // (u & 0x7F) << 7 as 2^-8 times its value (subnormal scales included). 0x7F is NaN and counts as 0.
+        const uint du = (data_a_packed32[a_offset + ib].d[0] >> (sub * 8u)) & 0xFFu;
+        const float d = du == 0x7Fu ? 0.0 : unpackHalf2x16((du & 0x7Fu) << 7).x * 4194304.0; // 2^(8+14)
+        const uint x = (data_a_packed32[a_offset + ib].qs[(sub * 8u + (iqs & 7)) / 4u] >> ((iqs & 8) >> 1)) & 0x0F0F0F0Fu;
+        const uint y = x >> 16;
+        const uint h01 = ((x & 0x7u) << 9) | ((x & 0x8u) << 12) | ((x & 0x700u) << 17) | ((x & 0x800u) << 20);
+        const uint h23 = ((y & 0x7u) << 9) | ((y & 0x8u) << 12) | ((y & 0x700u) << 17) | ((y & 0x800u) << 20);
+        return vec4(unpackHalf2x16(h01), unpackHalf2x16(h23)) * d;
+    }
+#endif
     const float d = ue4m3_to_fp32(data_a[a_offset + ib].d[sub]);
     const uint shift = (iqs & 8) >> 1; // 0 or 4
     const uint vui = data_a_packed32[a_offset + ib].qs[(sub * 8u + (iqs & 7)) / 4u] >> shift;
