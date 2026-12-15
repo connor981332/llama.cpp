@@ -1317,6 +1317,9 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 16, 1048577, 3, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
+    for (auto mk : std::vector<std::array<int64_t, 2>>{{1024, 2304}, {3072, 2304}, {2304, 3072}, {384, 2304}, {1023, 2304}, {67, 96}, {5, 32}})
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk[0], 1, mk[1], {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 66, 1, 256, {3, 2}, {2, 1}));
     for (int n : {1, 2, 3, 4}) {
         for (int64_t m : {64, 260, 512, 1024})
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, m == 260 ? 8192 : 2048, {1, 1}, {1, 1}));
