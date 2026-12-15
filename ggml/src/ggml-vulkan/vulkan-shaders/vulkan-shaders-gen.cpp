@@ -799,6 +799,7 @@ void process_shaders() {
     string_to_spv("situ_f32", "situ.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float"}});
     string_to_spv("depth_mix_f32", "depth_mix.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float"}});
     string_to_spv("rot_fused_f32",  "rot_fused.comp", {{"D_TYPE", "float"}});
+    string_to_spv("mul_mat_vec_q8_0_lean_f32_f32", "mul_mat_vec_q8_0_lean.comp", {{"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"DATA_A_Q8_0", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}});
     string_to_spv("rot_fused_f16",  "rot_fused.comp", {{"DATA_A_F16", "1"}, {"D_TYPE", "float"}});
     string_to_spv("rot_fused_q8_0", "rot_fused.comp", {{"DATA_A_Q8_0", "1"}, {"D_TYPE", "float"}});
     string_to_spv("short_conv_f32", "short_conv.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float"}});

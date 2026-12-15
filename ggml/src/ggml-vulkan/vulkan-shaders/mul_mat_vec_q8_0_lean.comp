@@ -1,0 +1,104 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+// Lean q8_0 mat-vec (used on Intel Alchemist): 8 values per thread and iteration as four 16-bit loads, B loaded once
+// per iteration for all rows, no manual unrolling and no out-of-bounds paths (q8_0 rows are whole 32-value blocks).
+// The generic mul_mat_vec.comp compiles to ~2,000 instructions and 214 sends here (4x unroll, B reloaded per row,
+// generic tails); this one to ~200. Same interface as mul_mat_vec.comp (push constants, bindings, fusion flags).
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A_RAW16 {uint16_t data_a_raw16[];};
+
+void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+    const uint tid = gl_LocalInvocationID.x;
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            temp[j][n] = FLOAT_TYPE(0);
+        }
+    }
+
+    // Weights through a raw 16-bit view (a q8_0 block is 17 words: the scale, then 16 words of values). Written this
+    // way the compiler issues B's two loads and all rows' weight loads back to back; through the block struct it
+    // interleaved them with the math (register-pressure schedule) and lost ~20% at m = 1024.
+    for (uint col = 8*tid; col < p.ncols; col += 8*BLOCK_SIZE) {
+        vec4 b0[NUM_COLS], b1[NUM_COLS];
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            b0[j] = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + col) / 4]);
+            b1[j] = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + col) / 4 + 1]);
+        }
+        // all NUM_ROWS rows (a compile-time count, so the loads of every row issue together); the last workgroup's
+        // extra rows re-read its last row and are not written
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            const uint row = min(first_row + n, first_row + num_rows - 1);
+            const uint base = (a_offset + (row*p.ncols + col) / QUANT_K) * 17 + 1 + (col % QUANT_K) / 2;
+            const float d = unpackHalf2x16(uint(data_a_raw16[base - 1 - (col % QUANT_K) / 2])).x;
+            const uint w0 = uint(data_a_raw16[base    ]) | (uint(data_a_raw16[base + 1]) << 16);
+            const uint w1 = uint(data_a_raw16[base + 2]) | (uint(data_a_raw16[base + 3]) << 16);
+            const vec4 v0 = vec4(bitfieldExtract(int(w0), 0, 8), bitfieldExtract(int(w0), 8, 8), bitfieldExtract(int(w0), 16, 8), bitfieldExtract(int(w0), 24, 8));
+            const vec4 v1 = vec4(bitfieldExtract(int(w1), 0, 8), bitfieldExtract(int(w1), 8, 8), bitfieldExtract(int(w1), 16, 8), bitfieldExtract(int(w1), 24, 8));
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                temp[j][n] += FLOAT_TYPE(d * (dot(v0, b0[j]) + dot(v1, b1[j])));
+            }
+        }
+    }
+
+#if USE_SUBGROUP_ADD
+    // Per subgroup, then one thread per (column, row) sums over the subgroups: the shared reduce_result has thread 0 sum
+    // every row in series, which costs more than the loop for these few-microsecond dispatches (m = 384: 8.1 vs 6.2 us).
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            temp[j][n] = subgroupAdd(temp[j][n]);
+        }
+    }
+    if (gl_SubgroupInvocationID == 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+                tmpsh[j][n][gl_SubgroupID] = temp[j][n];
+            }
+        }
+    }
+    barrier();
+    // divide by the specialization constant, not the runtime row count (integer division is slow)
+    const uint j = tid / NUM_ROWS;
+    const uint n = tid % NUM_ROWS;
+    if (j < NUM_COLS && n < num_rows) {
+        FLOAT_TYPE sum = FLOAT_TYPE(0);
+        for (uint s = 0; s < gl_NumSubgroups; ++s) {
+            sum += tmpsh[j][n][s];
+        }
+        APPLY_WEIGHT_SCALE(sum, first_row + n);
+        if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+            sum += FLOAT_TYPE(data_fuse0[j*p.batch_stride_d + d_offset + first_row + n]);
+        }
+        if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
+            sum += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
+        }
+        data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(sum);
+    }
+#else
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+#endif
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+
+    // do NUM_ROWS at a time, unless there aren't enough remaining rows
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) {
+            return;
+        }
+        compute_outputs(first_row, min(NUM_ROWS, p.stride_d - first_row));
+    }
+}
