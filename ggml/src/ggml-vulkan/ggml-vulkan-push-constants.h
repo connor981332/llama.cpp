@@ -840,6 +840,7 @@ struct vk_op_rot_fused_push_constants {
     uint32_t d_off, d_s1;
     uint32_t g_off, g_s2;
     uint32_t rows;
+    uint32_t fwht;  // R is the orthonormal Walsh-Hadamard matrix: apply it as a fast transform, don't read it
 };
 
 struct vk_op_short_conv_push_constants {

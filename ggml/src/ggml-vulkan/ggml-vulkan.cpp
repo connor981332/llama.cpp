@@ -15949,6 +15949,63 @@ static int ggml_vk_can_fuse_rot(ggml_backend_vk_context * ctx, const struct ggml
     return n;
 }
 
+// Walsh-Hadamard rotation matrices (llama-kv-cache.cpp ggml_gen_hadamard: entries +-(float)(1.0/sqrtf(n)), the sign of
+// (i, j) is the parity of popcount(i & j)). Recognized when a whole f32 n x n tensor is uploaded with exactly that
+// content; forgotten when anything else writes to it, or its buffer is cleared or freed. Inkling 2: the four rotation
+// kernels 2.12 -> 1.32 ms per token (perf logger), tg128 +1.8% (+1.4% at 16K).
+static void ggml_vk_hadamard_forget(const vk_buffer & buf, uint64_t lo, uint64_t hi) {
+    vk_device device = buf->device;
+    std::lock_guard<std::mutex> guard(device->hadamard_mutex);
+    auto range = device->hadamard_tensors.equal_range((uint64_t) (VkBuffer) buf->buffer);
+    for (auto it = range.first; it != range.second;) {
+        const auto & e = it->second;
+        if (e[0] < hi && lo < e[0] + e[1]) {
+            it = device->hadamard_tensors.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+static void ggml_vk_hadamard_note(const vk_buffer & buf, const ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    const uint64_t base = vk_tensor_offset(tensor) + tensor->view_offs;
+    ggml_vk_hadamard_forget(buf, base + offset, base + offset + size);
+    const int64_t n = tensor->ne[0];
+    if (tensor->type != GGML_TYPE_F32 || offset != 0 || size != ggml_nbytes(tensor) || tensor->ne[1] != n ||
+        tensor->ne[2] != 1 || tensor->ne[3] != 1 || !ggml_is_contiguous(tensor) || n < 16 || n > 256 || (n & (n - 1)) != 0) {
+        return;
+    }
+    const float v = 1.0 / sqrtf(n);
+    const float * h = (const float *) data;
+    for (int64_t i = 0; i < n; ++i) {
+        for (int64_t j = 0; j < n; ++j) {
+            if (h[i*n + j] != ((__builtin_popcountll(i & j) & 1) ? -v : v)) {
+                return;
+            }
+        }
+    }
+    vk_device device = buf->device;
+    std::lock_guard<std::mutex> guard(device->hadamard_mutex);
+    device->hadamard_tensors.insert({(uint64_t) (VkBuffer) buf->buffer, {base, (uint64_t) size, (uint64_t) n}});
+}
+
+static bool ggml_vk_is_hadamard(const ggml_tensor * t, uint32_t n) {
+    if (t->buffer == nullptr || t->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const vk_buffer & buf = ((ggml_backend_vk_buffer_context *) t->buffer->context)->dev_buffer;
+    const uint64_t base = vk_tensor_offset(t) + t->view_offs;
+    vk_device device = buf->device;
+    std::lock_guard<std::mutex> guard(device->hadamard_mutex);
+    auto range = device->hadamard_tensors.equal_range((uint64_t) (VkBuffer) buf->buffer);
+    for (auto it = range.first; it != range.second; ++it) {
+        if (it->second[0] == base && it->second[2] == n) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void ggml_vk_rot_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx) {
     vk_rot_chain c;
     GGML_ASSERT(ggml_vk_parse_rot_chain(cgraph, node_idx, true, nullptr, c));
@@ -15990,6 +16047,7 @@ void ggml_vk_rot_dispatch_fused(ggml_backend_vk_context * ctx, vk_context& subct
         pc.g_off = c.g ? get_misalign_bytes(ctx, c.g) / sizeof(float) : 0;
         pc.g_s2  = c.N * c.rows;
     }
+    pc.fwht  = ctx->device->subgroup_shuffle && ggml_vk_is_hadamard(c.mm->src[0], c.D) ? 1 : 0;
     std::array<uint32_t, 3> elements = { c.rows, c.T, 1 };
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, r_buf, w_buf, i_buf, d_buf, g_buf }, pc, elements);
 }
@@ -16772,6 +16830,9 @@ bool ggml_backend_buffer_is_vk(ggml_backend_buffer_t buffer) {
 void ggml_backend_vk_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     VK_LOG_MEMORY("ggml_backend_vk_buffer_free_buffer()");
     ggml_backend_vk_buffer_context * ctx = (ggml_backend_vk_buffer_context *)buffer->context;
+    if (ctx->dev_buffer) {
+        ggml_vk_hadamard_forget(ctx->dev_buffer, 0, UINT64_MAX);
+    }
     ggml_vk_destroy_buffer(ctx->dev_buffer);
     delete ctx;
 }
@@ -16801,6 +16862,7 @@ void ggml_backend_vk_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_ten
 
     uint32_t val32 = (uint32_t)value * 0x01010101;
     ggml_vk_buffer_memset(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, val32, size);
+    ggml_vk_hadamard_forget(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, vk_tensor_offset(tensor) + tensor->view_offs + offset + size);
 }
 
 void ggml_backend_vk_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
@@ -16813,6 +16875,7 @@ void ggml_backend_vk_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor
     }
 
     ggml_vk_buffer_write(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, data, size);
+    ggml_vk_hadamard_note(buf, tensor, data, offset, size);
 }
 
 void ggml_backend_vk_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset,
@@ -16827,6 +16890,7 @@ void ggml_backend_vk_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_ten
     }
 
     ggml_vk_buffer_write_2d(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, data, stride_data, stride_tensor, size, n_copies);
+    ggml_vk_hadamard_forget(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, vk_tensor_offset(tensor) + tensor->view_offs + offset + stride_tensor * (n_copies - 1) + size);
 }
 
 void ggml_backend_vk_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -16870,6 +16934,7 @@ bool ggml_backend_vk_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_
         vk_buffer dst_buf = dst_buf_ctx->dev_buffer;
 
         ggml_vk_buffer_copy(dst_buf, vk_tensor_offset(dst) + dst->view_offs, src_buf, vk_tensor_offset(src) + src->view_offs, ggml_nbytes(src));
+        ggml_vk_hadamard_forget(dst_buf, vk_tensor_offset(dst) + dst->view_offs, vk_tensor_offset(dst) + dst->view_offs + ggml_nbytes(src));
 
         return true;
     }
@@ -16921,6 +16986,9 @@ bool ggml_backend_vk_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, const ggm
                        ggml_vk_tensor_dev_buffer(srcs[i]), vk_tensor_offset(srcs[i]) + srcs[i]->view_offs, ggml_nbytes(srcs[i]) };
     }
     ggml_vk_buffer_copy_n(regions.data(), n_tensors);
+    for (size_t i = 0; i < n_tensors; i++) {
+        ggml_vk_hadamard_forget(regions[i].dst, regions[i].dst_offset, regions[i].dst_offset + regions[i].size);
+    }
     return true;
 
     UNUSED(buffer);
@@ -16932,6 +17000,7 @@ void ggml_backend_vk_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     // set all bytes of a u32 to the same 1 byte value
     uint32_t val32 = (uint32_t)value * 0x01010101;
     ggml_vk_buffer_memset(ctx->dev_buffer, 0, val32, buffer->size);
+    ggml_vk_hadamard_forget(ctx->dev_buffer, 0, UINT64_MAX);
 }
 
 const char * ggml_backend_vk_buffer_type_name(ggml_backend_buffer_type_t buft) {
@@ -17081,6 +17150,8 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
     }
 
     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
+    ggml_vk_hadamard_forget(buf_ctx->dev_buffer, vk_tensor_offset(tensor) + tensor->view_offs + offset,
+                            vk_tensor_offset(tensor) + tensor->view_offs + offset + stride_tensor * (n_copies - 1) + size);
 
     vk_context cpy_ctx;
 

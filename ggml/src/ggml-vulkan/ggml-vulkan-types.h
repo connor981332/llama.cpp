@@ -873,6 +873,10 @@ struct vk_device_struct {
     bool subgroup_basic;
     bool subgroup_arithmetic;
     bool subgroup_shuffle;
+    // f32 tensors whose content is exactly the orthonormal Sylvester Walsh-Hadamard matrix (the KV-cache rotations),
+    // found on upload: VkBuffer handle -> {offset, size, n}. The fused rotation kernel applies them as a fast transform.
+    std::mutex hadamard_mutex;
+    std::multimap<uint64_t, std::array<uint64_t, 3>> hadamard_tensors;
     bool subgroup_ballot;
     bool subgroup_clustered;
     bool subgroup_vote;
