@@ -1333,6 +1333,7 @@ struct test_rot_fused : public test_case {
     const int mode;
     const int64_t hd, nh, T, D;
     const ggml_type type_dst;
+    const int hadamard; // R: 0 random, 1 the orthonormal Walsh-Hadamard matrix (as the KV cache), 2 that with one entry changed
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -1342,11 +1343,12 @@ struct test_rot_fused : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR6(mode, hd, nh, T, D, type_dst);
+        return VARS_TO_STR7(mode, hd, nh, T, D, type_dst, hadamard);
     }
 
-    test_rot_fused(int mode = 0, int64_t hd = 128, int64_t nh = 8, int64_t T = 1, int64_t D = 128, ggml_type type_dst = GGML_TYPE_Q8_0)
-        : mode(mode), hd(hd), nh(nh), T(T), D(D), type_dst(type_dst) {}
+    test_rot_fused(int mode = 0, int64_t hd = 128, int64_t nh = 8, int64_t T = 1, int64_t D = 128, ggml_type type_dst = GGML_TYPE_Q8_0,
+                   int hadamard = 0)
+        : mode(mode), hd(hd), nh(nh), T(T), D(D), type_dst(type_dst), hadamard(hadamard) {}
 
     double max_nmse_err() override {
         return type_dst == GGML_TYPE_Q8_0 ? 1e-3 : 1e-5;
@@ -1400,6 +1402,19 @@ struct test_rot_fused : public test_case {
                 }
                 std::shuffle(cells.begin(), cells.end(), rng);
                 ggml_backend_tensor_set(t, cells.data(), 0, ggml_nbytes(t));
+            } else if (t->type == GGML_TYPE_F32 && strcmp(t->name, "rot") == 0 && hadamard != 0) {
+                // as llama-kv-cache.cpp's ggml_gen_hadamard
+                std::vector<float> h(D*D);
+                const float v = 1.0 / sqrtf(D);
+                for (int64_t i = 0; i < D; ++i) {
+                    for (int64_t j = 0; j < D; ++j) {
+                        h[i*D + j] = (__builtin_popcountll(i & j) & 1) ? -v : v;
+                    }
+                }
+                if (hadamard == 2) {
+                    h[D + 3] *= 0.5f;
+                }
+                ggml_backend_tensor_set(t, h.data(), 0, ggml_nbytes(t));
             } else if (t->type == GGML_TYPE_F32 && strcmp(t->name, "rot") == 0) {
                 init_tensor_uniform(t, -0.2f, 0.2f);
             } else {
@@ -4545,28 +4560,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
     }
     for (int64_t T : { 1, 3 }) {
-        for (int64_t Q : { 1, 3, 4 }) {
-            for (int64_t B : { 1, 3, 12, 16 }) {
-                test_cases.emplace_back(new test_depth_mix(2304, B, Q, T));
+        for (int had : { 0, 1, 2 }) {
+            for (ggml_type t : { GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_F32 }) {
+                test_cases.emplace_back(new test_rot_fused(0, 128, 8, T, 128, t, had));
+                test_cases.emplace_back(new test_rot_fused(1, 128, 8, T, 64, t, had));
             }
+            test_cases.emplace_back(new test_rot_fused(2, 128, 24, T, 128, GGML_TYPE_Q8_0, had));
+            test_cases.emplace_back(new test_rot_fused(3, 128, 24, T, 64, GGML_TYPE_Q8_0, had));
+            test_cases.emplace_back(new test_rot_fused(1, 64, 4, T, 32, GGML_TYPE_Q8_0, had));
         }
-        test_cases.emplace_back(new test_depth_mix(2304, 5, 3, T, true));
-        test_cases.emplace_back(new test_depth_mix(100, 2, 2, T));
-        // around one block of elements, with and without n % 4 == 0
-        for (int64_t n : { 256, 257, 1001 }) {
-            test_cases.emplace_back(new test_depth_mix(n, 4, 1, T));
-            test_cases.emplace_back(new test_depth_mix(n, 4, 3, T));
-        }
-    }
-    test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 1, true));
-    for (int64_t T : { 1, 3 }) {
-        for (ggml_type t : { GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_F32 }) {
-            test_cases.emplace_back(new test_rot_fused(0, 128, 8, T, 128, t));
-            test_cases.emplace_back(new test_rot_fused(1, 128, 8, T, 64, t));
-        }
-        test_cases.emplace_back(new test_rot_fused(2, 128, 24, T, 128));
-        test_cases.emplace_back(new test_rot_fused(3, 128, 24, T, 64));
-        test_cases.emplace_back(new test_rot_fused(1, 64, 4, T, 32));
     }
     // Preserve coverage of the fork's legacy MUL_MAT depth-mix fusion separately
     // from upstream's OUT_PROD-based model graph.
