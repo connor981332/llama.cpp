@@ -11,6 +11,7 @@
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
 
 #define BLOCK_SIZE 128
 
@@ -48,6 +49,7 @@ layout (push_constant) uniform parameter {
     uint g_off;
     uint g_s2;     // token stride of g
     uint rows;     // rows per token
+    uint fwht;     // R is the orthonormal Sylvester Walsh-Hadamard matrix (checked on upload): fast transform, R unread
 } p;
 
 shared float xs[BLOCK_SIZE];
@@ -85,7 +87,25 @@ void main() {
     barrier();
 
     float y = 0.0f;
-    if (act) {
+    if (p.fwht != 0) {
+        // y = H x / sqrt(D) in log2(D) butterfly stages, within each D-block (stages never cross a block boundary);
+        // inactive threads hold 0 and their blocks are discarded. Stages below the subgroup size use shuffles, the
+        // rest shared memory. Replaces D loads of R and D FMAs per thread (the 128x128 matrix load of Q and K).
+        float h = v;
+        for (uint s = 1; s < p.D; s <<= 1) {
+            float o;
+            if (s < gl_SubgroupSize) {
+                o = subgroupShuffleXor(h, s);
+            } else {
+                barrier();
+                xs[tid] = h;
+                barrier();
+                o = xs[tid ^ s];
+            }
+            h = (tid & s) != 0 ? o - h : h + o;
+        }
+        y = h * inversesqrt(float(p.D));
+    } else if (act) {
         const uint b = tid / p.D;
         const uint i = tid - b*p.D;
         const uint rb = p.r_off + i*p.D;
