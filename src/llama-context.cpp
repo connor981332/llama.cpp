@@ -2525,6 +2525,26 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+// Research (LLAMA_UBATCH_MAX=n): the attention mask and the attention scratch grow with n_ubatch x the cells in use, and the
+// compute buffer is reserved for n_ubatch x n_ctx. While the context is mostly empty a larger ubatch needs about the same
+// memory, and an expert that stays on the host is uploaded once per ubatch instead of once per n_ubatch tokens.
+uint32_t llama_context::n_ubatch_for(uint32_t n_tokens) const {
+    static const uint32_t n_max = getenv("LLAMA_UBATCH_MAX") ? atoi(getenv("LLAMA_UBATCH_MAX")) : 0;
+    uint32_t res = cparams.n_ubatch;
+    if (n_max <= res || n_tokens <= res || !cparams.causal_attn || cparams.pipeline_parallel || cparams.training) {
+        return res;
+    }
+    uint64_t n_used = n_tokens;
+    for (uint32_t s = 0; s < cparams.n_seq_max; ++s) {
+        n_used += memory->seq_pos_max(s) + 1;
+    }
+    const uint64_t budget = (uint64_t) cparams.n_ubatch*cparams.n_ctx;
+    while (res*2 <= n_max && (uint64_t) res*2*n_used <= budget) {
+        res *= 2;
+    }
+    return res;
+}
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -2668,7 +2688,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     llama_memory_context_ptr mctx;
 
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+        mctx = memory->init_batch(*balloc, n_ubatch_for(n_tokens_all), embd_all);
         if (!mctx) {
             return -2;
         }
