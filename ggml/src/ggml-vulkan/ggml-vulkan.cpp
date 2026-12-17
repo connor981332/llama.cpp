@@ -1705,7 +1705,7 @@ static std::vector<uint32_t> get_fa_spec_constants(const vk_device& device, cons
 
 // Intel Arc Alchemist (DG2), including Arc Pro and Flex, by PCI device ID.
 // Other Xe1 devices with coopmat (e.g. Arrow Lake-H) keep their own tuning.
-static bool ggml_vk_intel_alchemist(const vk_device& device) {
+bool ggml_vk_intel_alchemist(const vk_device& device) {
     const uint32_t id = device->properties.deviceID;
     return device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == INTEL_XE1 && id >= 0x5690 && id <= 0x56C2;
 }
