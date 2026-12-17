@@ -10,10 +10,14 @@
 #include <set>
 #include <sstream>
 
+bool ggml_vk_intel_alchemist(const vk_device & device);
+
 bool ggml_vk_codegen_enabled(const vk_device & device) {
-    GGML_UNUSED(device);
     static const bool env = getenv("GGML_VK_DISABLE_CODEGEN") == nullptr;
-    return env;
+    // Alchemist: the epilogues take the nodes of the hand-written Inkling 2 fusions (depth mix, short conv, NVFP4
+    // MUL_MAT_ID -> MUL): tg128 34.5 with them, 40.3 without (Qwen4 level). Opt in with GGML_VK_ALCHEMIST_CODEGEN.
+    static const bool alchemist = getenv("GGML_VK_ALCHEMIST_CODEGEN") != nullptr;
+    return env && (alchemist || device == nullptr || !ggml_vk_intel_alchemist(device));
 }
 
 std::vector<vk_epilogue> & vk_epilogue_cache::get(uint64_t uid, int n_nodes) {
