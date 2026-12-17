@@ -2170,7 +2170,7 @@ static bool ggml_vk_fa_scalar_uses_mmq(const vk_device& device, ggml_type k_type
 
 // Intel Arc Alchemist (DG2), including Arc Pro and Flex, by PCI device ID.
 // Other Xe1 devices with coopmat (e.g. Arrow Lake-H) keep their own tuning.
-static bool ggml_vk_intel_alchemist(const vk_device& device);
+bool ggml_vk_intel_alchemist(const vk_device& device);
 
 // SIMD16 for small reduction shaders on Alchemist: ANV's SIMD32 is slower for them (rms_norm 2-3x, depth mix and topk_moe ~20%)
 static bool ggml_vk_alchemist_sg16(const vk_device& device) {
@@ -2178,7 +2178,7 @@ static bool ggml_vk_alchemist_sg16(const vk_device& device) {
            16 <= device->subgroup_max_size;
 }
 
-static bool ggml_vk_intel_alchemist(const vk_device& device) {
+bool ggml_vk_intel_alchemist(const vk_device& device) {
     const uint32_t id = device->properties.deviceID;
     return device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == INTEL_XE1 && id >= 0x5690 && id <= 0x56C2;
 }
