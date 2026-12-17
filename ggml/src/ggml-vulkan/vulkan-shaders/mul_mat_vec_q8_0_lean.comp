@@ -75,14 +75,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
         for (uint s = 0; s < gl_NumSubgroups; ++s) {
             sum += tmpsh[j][n][s];
         }
-        APPLY_WEIGHT_SCALE(sum, first_row + n);
-        if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
-            sum += FLOAT_TYPE(data_fuse0[j*p.batch_stride_d + d_offset + first_row + n]);
-        }
-        if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
-            sum += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
-        }
-        data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(sum);
+        store_output(j, n, d_offset, first_row, sum);
     }
 #else
     reduce_result(temp, d_offset, first_row, num_rows, tid);
