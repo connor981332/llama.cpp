@@ -302,6 +302,8 @@ public:
 private:
     llm_graph_result * get_gf_res_prev();
 
+    uint32_t n_ubatch_for(uint32_t n_tokens) const;
+
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
