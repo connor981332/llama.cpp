@@ -15,6 +15,7 @@
 
 #include <assert.h>
 #include <limits.h>
+#include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1206,7 +1207,28 @@ struct ggml_backend_sched_split {
     struct ggml_cgraph graph;
 };
 
+// Experimental Qwen4 boundary schedule, owned by one allocated scheduler graph.
+struct moonshot_split_plan {
+    std::vector<int> activation_inputs;
+    std::vector<int> weight_inputs;
+    std::vector<bool> prefetch_safe;
+    bool cpu_expert = false;
+};
+struct moonshot_plan {
+    int mode;
+    int64_t prepare_us;
+    uint64_t executions = 0;
+    uint64_t prefetch_waits = 0;
+    uint64_t duplicate_waits_avoided = 0;
+    uint64_t batched_boundaries = 0;
+    uint64_t batched_tensors = 0;
+    uint64_t batched_bytes = 0;
+    bool prefetch_waited = false;
+    std::vector<moonshot_split_plan> splits;
+};
+
 struct ggml_backend_sched {
+    moonshot_plan * moonshot; // invalidated with the allocated graph
     bool is_reset; // true if the scheduler has been reset since the last graph split
     bool is_alloc;
 
@@ -1533,6 +1555,9 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
 
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
 void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+    // A split rebuild invalidates every pointer and dependency in the plan.
+    delete sched->moonshot;
+    sched->moonshot = nullptr;
     // reset splits
     sched->n_splits = 0;
     sched->n_graph_inputs = 0;
@@ -2260,7 +2285,15 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     if (split == &sched->splits[sched->prefetch_split]) {
         for (int i = 0; i < sched->n_prefetched; i++) {
             if (sched->prefetched[i] == input) {
-                ggml_backend_event_synchronize(sched->prefetch_events[sched->prefetch_backend_id]);
+                if (sched->moonshot && sched->moonshot->mode == 2 && sched->moonshot->prefetch_waited) {
+                    sched->moonshot->duplicate_waits_avoided++;
+                } else {
+                    ggml_backend_event_synchronize(sched->prefetch_events[sched->prefetch_backend_id]);
+                    if (sched->moonshot && sched->moonshot->mode == 2) {
+                        sched->moonshot->prefetch_waited = true;
+                        sched->moonshot->prefetch_waits++;
+                    }
+                }
                 return false;
             }
         }
@@ -2312,11 +2345,68 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     return false;
 }
 
+// Construct after allocation: tensor buffers and split copies are then fixed until reset.
+// Guard narrowly on the Qwen4 graph marker and a CPU expert split between GPU splits.
+static void moonshot_plan_build(ggml_backend_sched_t sched, ggml_cgraph * graph) {
+    const char * env = getenv("GGML_MOONSHOT_PLAN");
+    if (!env || (strcmp(env, "1") && strcmp(env, "2") && strcmp(env, "3")) || sched->n_copies != 1 || sched->callback_eval) return;
+    bool qwen_marker = false, hc_marker = false, boundary = false;
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        if (strstr(graph->nodes[i]->name, "ffn_moe_out") != nullptr) qwen_marker = true;
+        if (strstr(graph->nodes[i]->name, "hc_init") != nullptr) hc_marker = true;
+    }
+    for (int i = 1; i + 1 < sched->n_splits; ++i) {
+        auto & split = sched->splits[i];
+        if (ggml_backend_dev_type(sched->backends[split.backend_id]->device) != GGML_BACKEND_DEVICE_TYPE_CPU ||
+            ggml_backend_dev_type(sched->backends[sched->splits[i-1].backend_id]->device) == GGML_BACKEND_DEVICE_TYPE_CPU ||
+            ggml_backend_dev_type(sched->backends[sched->splits[i+1].backend_id]->device) == GGML_BACKEND_DEVICE_TYPE_CPU) continue;
+        for (int j = 0; j < split.graph.n_nodes; ++j)
+            if (split.graph.nodes[j]->op == GGML_OP_MUL_MAT_ID) boundary = true;
+    }
+    if (!qwen_marker || !hc_marker || !boundary) return;
+    const int64_t start = ggml_time_us();
+    auto * plan = new moonshot_plan{};
+    plan->mode = atoi(env);
+    plan->splits.resize(sched->n_splits);
+    for (int i = 0; i < sched->n_splits; ++i) {
+        auto & split = sched->splits[i];
+        auto & ps = plan->splits[i];
+        if (ggml_backend_dev_type(sched->backends[split.backend_id]->device) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            for (int j = 0; j < split.graph.n_nodes; ++j)
+                if (split.graph.nodes[j]->op == GGML_OP_MUL_MAT_ID) ps.cpu_expert = true;
+        }
+        for (int j = 0; j < split.n_inputs; ++j) {
+            auto * input = split.inputs[j].tensor;
+            if (ggml_backend_sched_split_input_requires_copy(sched, &split.inputs[j])) {
+                (ggml_backend_sched_is_host_weight(input) ? ps.weight_inputs : ps.activation_inputs).push_back(j);
+            }
+        }
+        if (i + 1 == sched->n_splits) continue;
+        auto & next = sched->splits[i+1];
+        ps.prefetch_safe.resize(next.n_inputs, true);
+        for (int j = 0; j < next.n_inputs; ++j) {
+            auto * input = next.inputs[j].tensor;
+            const auto * base = input->view_src ? input->view_src : input;
+            for (int k = 0; k < split.graph.n_nodes; ++k) {
+                const auto * node = split.graph.nodes[k];
+                if (!ggml_is_view_op(node->op) && (node == base || node->view_src == base)) {
+                    ps.prefetch_safe[j] = false;
+                    break;
+                }
+            }
+        }
+    }
+    plan->prepare_us = ggml_time_us() - start;
+    sched->moonshot = plan;
+    GGML_LOG_INFO("moonshot plan built: mode=%d prepare_us=%" PRId64 " splits=%zu\n", plan->mode, plan->prepare_us, plan->splits.size());
+}
+
 // the inputs of the next split that are computed on the backend of this split before it, and copied to host memory,
 // are copied before this split computes, so that the next split waits for these copies instead of this split
 // e.g. a CPU split runs while a GPU split computes, if it reads only the results of the earlier splits
 static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int split_id) {
     sched->n_prefetched = 0;
+    if (sched->moonshot) sched->moonshot->prefetch_waited = false;
     if (split_id + 1 >= sched->n_splits) {
         return;
     }
@@ -2346,9 +2436,13 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
 
         // not if this split computes or writes the input
         bool written = false;
-        for (int j = 0; j < split->graph.n_nodes && !written; j++) {
-            const struct ggml_tensor * node = split->graph.nodes[j];
-            written = !ggml_is_view_op(node->op) && (node == base || node->view_src == base);
+        if (sched->moonshot && sched->moonshot->mode == 2) {
+            written = !sched->moonshot->splits[split_id].prefetch_safe[i];
+        } else {
+            for (int j = 0; j < split->graph.n_nodes && !written; j++) {
+                const struct ggml_tensor * node = split->graph.nodes[j];
+                written = !ggml_is_view_op(node->op) && (node == base || node->view_src == base);
+            }
         }
         if (written) {
             continue;
@@ -2373,11 +2467,60 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
     }
 }
 
+// Mode 3 batches activation and route reads only at a CPU expert boundary.
+// The ordinary path is retained whenever any assumption cannot be proved.
+static bool moonshot_batch_expert_inputs(ggml_backend_sched_t sched, int split_id) {
+    auto & ps = sched->moonshot->splits[split_id];
+    auto * split = &sched->splits[split_id];
+    const size_t n = ps.activation_inputs.size();
+    if (!ps.cpu_expert || n < 2 || n > GGML_SCHED_MAX_SPLIT_INPUTS ||
+        sched->events[split->backend_id][sched->cur_copy] != nullptr ||
+        (sched->n_prefetched > 0 && sched->prefetch_split == split_id)) return false;
+    ggml_backend_t cpu = sched->backends[split->backend_id];
+    if (cpu->iface.cpy_tensor_async != nullptr) return false;
+    const ggml_tensor * srcs[GGML_SCHED_MAX_SPLIT_INPUTS];
+    void * dsts[GGML_SCHED_MAX_SPLIT_INPUTS];
+    size_t offsets[GGML_SCHED_MAX_SPLIT_INPUTS] = {};
+    size_t sizes[GGML_SCHED_MAX_SPLIT_INPUTS];
+    ggml_backend_t source_backend = nullptr;
+    ggml_backend_buffer_t first_buffer = nullptr;
+    uint64_t bytes = 0;
+    for (size_t i = 0; i < n; ++i) {
+        int input_id = ps.activation_inputs[i];
+        auto * src = split->inputs[input_id].tensor;
+        auto * dst = ggml_backend_sched_split_input_copy(sched, split, input_id);
+        auto * srcbuf = src->view_src ? src->view_src->buffer : src->buffer;
+        auto * dstbuf = dst->view_src ? dst->view_src->buffer : dst->buffer;
+        auto * backend = ggml_backend_sched_get_tensor_backend(sched, src);
+        if ((src->flags & GGML_TENSOR_FLAG_INPUT) || !srcbuf || !dstbuf || !src->data || !dst->data ||
+            ggml_backend_buffer_is_host(srcbuf) || !ggml_backend_buffer_is_host(dstbuf) ||
+            !srcbuf->iface.get_tensor_n || !ggml_are_same_layout(src, dst) ||
+            ggml_backend_dev_type(backend->device) == GGML_BACKEND_DEVICE_TYPE_CPU ||
+            (source_backend && source_backend != backend) ||
+            (first_buffer && first_buffer->buft != srcbuf->buft)) return false;
+        source_backend = backend;
+        first_buffer = srcbuf;
+        srcs[i] = src;
+        dsts[i] = dst->data;
+        sizes[i] = ggml_nbytes(src);
+        bytes += sizes[i];
+    }
+    // Both synchronizations correspond to those in the generic synchronous copy path.
+    ggml_backend_synchronize(cpu);
+    ggml_backend_synchronize(source_backend);
+    first_buffer->iface.get_tensor_n(first_buffer, srcs, dsts, offsets, sizes, n);
+    sched->moonshot->batched_boundaries++;
+    sched->moonshot->batched_tensors += n;
+    sched->moonshot->batched_bytes += bytes;
+    return true;
+}
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
 
     int prev_backend_id = -1;
+    if (sched->moonshot) sched->moonshot->executions++;
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
@@ -2397,10 +2540,17 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         bool host_read_pending = false;
-        for (int input_id = 0; input_id < split->n_inputs; input_id++) {
-            struct ggml_tensor * input = split->inputs[input_id].tensor;
-            if (!ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
-                host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
+        if (sched->moonshot) {
+            bool batched = sched->moonshot->mode == 3 && moonshot_batch_expert_inputs(sched, split_id);
+            if (!batched) {
+                for (int input_id : sched->moonshot->splits[split_id].activation_inputs)
+                    host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
+            }
+        } else {
+            for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                struct ggml_tensor * input = split->inputs[input_id].tensor;
+                if (!ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id]))
+                    host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
             }
         }
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
@@ -2410,10 +2560,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
         ggml_backend_sched_prefetch_inputs(sched, split_id);
-        for (int input_id = 0; input_id < split->n_inputs; input_id++) {
-            struct ggml_tensor * input = split->inputs[input_id].tensor;
-            if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
+        if (sched->moonshot) {
+            for (int input_id : sched->moonshot->splits[split_id].weight_inputs)
                 ggml_backend_sched_copy_input(sched, split, input_id);
+        } else {
+            for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                struct ggml_tensor * input = split->inputs[input_id].tensor;
+                if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id]))
+                    ggml_backend_sched_copy_input(sched, split, input_id);
             }
         }
 
@@ -2604,6 +2758,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
         }
         ggml_backend_event_free(sched->prefetch_events[b]);
     }
+    delete sched->moonshot;
     ggml_gallocr_free(sched->galloc);
     ggml_free(sched->ctx);
     ggml_hash_set_free(&sched->hash_set);
@@ -2627,6 +2782,14 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
 
 void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
+    if (sched->moonshot) {
+        GGML_LOG_INFO("moonshot plan: mode=%d prepare_us=%" PRId64 " executions=%" PRIu64 " splits=%zu prefetch_waits=%" PRIu64 " avoided=%" PRIu64 " batches=%" PRIu64 " tensors=%" PRIu64 " bytes=%" PRIu64 "\n",
+            sched->moonshot->mode, sched->moonshot->prepare_us, sched->moonshot->executions, sched->moonshot->splits.size(),
+            sched->moonshot->prefetch_waits, sched->moonshot->duplicate_waits_avoided, sched->moonshot->batched_boundaries,
+            sched->moonshot->batched_tensors, sched->moonshot->batched_bytes);
+        delete sched->moonshot;
+        sched->moonshot = nullptr;
+    }
     // reset state for the next run
     if (!sched->is_reset) {
         ggml_hash_set_reset(&sched->hash_set);
@@ -2712,6 +2875,7 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     }
 
     sched->is_alloc = true;
+    moonshot_plan_build(sched, graph);
 
     return true;
 }
