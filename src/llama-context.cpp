@@ -7,6 +7,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-kv-cache.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -1177,6 +1178,31 @@ void llama_context::sched_reserve() {
         n_inputs_tg        = get_gf_res_reserve()->inputs.size();
         n_input_tensors_tg = this->n_input_tensors;
     }
+
+    // LLAMA_ADMIT=2: also reserve the largest ubatch at the cells where the estimate stops using it, so that the fit of the
+    // parameters (no_alloc) counts the growth and nothing is reallocated at run time
+    if (getenv("LLAMA_ADMIT") && atoi(getenv("LLAMA_ADMIT")) >= 2 && getenv("LLAMA_UBATCH_MAX") && memory &&
+            cparams.causal_attn && !cparams.training && !cparams.pipeline_parallel) {
+        const uint32_t ub = std::min<uint32_t>(atoi(getenv("LLAMA_UBATCH_MAX")), cparams.n_batch);
+        if (ub > cparams.n_ubatch) {
+            llama_kv_reserve_cells = std::max<uint32_t>(ub, GGML_PAD((uint64_t) cparams.n_ubatch*cparams.n_ctx/ub, 256));
+            const auto mctx_grow = memory->init_full();
+            std::vector<size_t> sizes(backend_ptrs.size(), 0);
+            const auto * gf = graph_reserve(ub, n_seqs, std::min(ub, cparams.n_outputs_max), mctx_grow.get(),
+                    model.no_alloc(), model.no_alloc() ? sizes.data() : nullptr);
+            llama_kv_reserve_cells = 0;
+            if (!gf) {
+                throw std::runtime_error("failed to allocate the compute buffers of the largest ubatch");
+            }
+            if (model.no_alloc()) {
+                for (size_t i = 0; i < sizes.size(); ++i) {
+                    backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], sizes[i]);
+                }
+            }
+        }
+    }
+
+    admit_probe(n_seqs);
 
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
     {
@@ -2528,6 +2554,49 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 // Research (LLAMA_UBATCH_MAX=n): the attention mask and the attention scratch grow with n_ubatch x the cells in use, and the
 // compute buffer is reserved for n_ubatch x n_ctx. While the context is mostly empty a larger ubatch needs about the same
 // memory, and an expert that stays on the host is uploaded once per ubatch instead of once per n_ubatch tokens.
+void llama_context::admit_probe(uint32_t n_seqs) {
+    admit.clear();
+    const char * env = getenv("LLAMA_ADMIT");
+    const uint32_t n_max = getenv("LLAMA_UBATCH_MAX") ? atoi(getenv("LLAMA_UBATCH_MAX")) : 0;
+    if (env == nullptr || atoi(env) == 0 || model.no_alloc() || !memory || n_max <= cparams.n_ubatch) {
+        return;
+    }
+    const int64_t t0 = ggml_time_us();
+    std::vector<size_t> have(backend_ptrs.size());
+    for (size_t i = 0; i < have.size(); ++i) {
+        have[i] = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+    }
+    int n_probes = 0;
+    auto fits = [&](uint32_t ub, uint32_t cells) {
+        llama_kv_reserve_cells = cells;
+        const auto mctx = memory->init_full();
+        std::vector<size_t> need(backend_ptrs.size(), 0);
+        const auto * gf = graph_reserve(ub, n_seqs, std::min(ub, cparams.n_outputs_max), mctx.get(), true, need.data());
+        llama_kv_reserve_cells = 0;
+        n_probes++;
+        bool ok = gf != nullptr;
+        for (size_t i = 0; i < need.size(); ++i) {
+            LLAMA_LOG_DEBUG("%s: ubatch %u cells %u: %s needs %.1f of %.1f MiB\n", __func__, ub, cells,
+                    ggml_backend_name(backend_ptrs[i]), need[i]/1048576.0, have[i]/1048576.0);
+            ok = ok && need[i] <= have[i];
+        }
+        return ok;
+    };
+    for (uint32_t ub = cparams.n_ubatch*2; ub <= n_max; ub *= 2) {
+        // the sizes are not monotonic in the cells (allocator packing), so scan up and stop at the first that does not fit
+        const uint32_t n_units = cparams.n_ctx_seq/256;
+        const uint32_t step    = std::max(1u, n_units/32);
+        uint32_t lo = 0;
+        for (uint32_t u = std::min(n_units, std::max(step, ub/256)); u > lo && fits(ub, u*256); u = std::min(n_units, u + step)) {
+            lo = u;
+        }
+        admit.emplace_back(ub, lo*256);
+        LLAMA_LOG_INFO("%s: ubatch %5u fits up to %u of %u cells (the estimate allows %u)\n", __func__, ub, lo*256,
+                cparams.n_ctx_seq, (uint32_t) ((uint64_t) cparams.n_ubatch*cparams.n_ctx/ub));
+    }
+    LLAMA_LOG_INFO("%s: %d probes in %.1f ms\n", __func__, n_probes, (ggml_time_us() - t0)/1e3);
+}
+
 uint32_t llama_context::n_ubatch_for(uint32_t n_tokens) const {
     static const uint32_t n_max = getenv("LLAMA_UBATCH_MAX") ? atoi(getenv("LLAMA_UBATCH_MAX")) : 0;
     uint32_t res = cparams.n_ubatch;
@@ -2537,6 +2606,14 @@ uint32_t llama_context::n_ubatch_for(uint32_t n_tokens) const {
     uint64_t n_used = n_tokens;
     for (uint32_t s = 0; s < cparams.n_seq_max; ++s) {
         n_used += memory->seq_pos_max(s) + 1;
+    }
+    if (!admit.empty()) {
+        for (const auto & [ub, cells] : admit) {
+            if (GGML_PAD(n_used, 256) <= cells) {
+                res = std::max(res, ub);
+            }
+        }
+        return res;
     }
     const uint64_t budget = (uint64_t) cparams.n_ubatch*cparams.n_ctx;
     while (res*2 <= n_max && (uint64_t) res*2*n_used <= budget) {
