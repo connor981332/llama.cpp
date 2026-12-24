@@ -304,6 +304,11 @@ private:
 
     uint32_t n_ubatch_for(uint32_t n_tokens) const;
 
+    // LLAMA_ADMIT=1: for each ubatch above n_ubatch, the most KV cells with which its graph still fits in the reserved
+    // compute buffers, from exact allocator sizes instead of the rows*cells estimate
+    void admit_probe(uint32_t n_seqs);
+    std::vector<std::pair<uint32_t, uint32_t>> admit; // ubatch, cells
+
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,

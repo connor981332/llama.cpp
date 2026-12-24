@@ -557,7 +557,14 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
     if (kpool_track()) {
         mem->kpool_layout_update();
         auto st = kpool_build_sizes();
-        st.n_pool_real = std::max(st.n_pool_real, mem->kpool_n_max());
+        uint32_t n_pool_full = mem->kpool_n_max();
+        if (llama_kv_reserve_cells != 0) {
+            // the pools of the cells that the reservation assumes, see llama_context::admit_probe
+            const uint64_t n_size = mem->get_mem_idx()->get_size();
+            const uint64_t n_cell = std::min<uint64_t>(llama_kv_reserve_cells, n_size);
+            n_pool_full = (uint32_t) ((n_pool_full*n_cell + n_size - 1)/n_size);
+        }
+        st.n_pool_real = std::max(st.n_pool_real, n_pool_full);
         st.n_pool_ub   = st.n_pool_real;
         st.n_new   = st.n_pool_real;
         st.n_new_g = std::max(st.n_new, 1u);

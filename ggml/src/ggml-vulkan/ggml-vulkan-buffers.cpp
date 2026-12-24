@@ -203,6 +203,11 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
 
     device->memory_logger->log_allocation(buf, size);
 
+    static const bool alloc_log = getenv("GGML_VK_ALLOC_LOG") != nullptr;
+    if (alloc_log) {
+        fprintf(stderr, "vkalloc %.2f MiB %s\n", size/1048576.0, to_string(buf->memory_property_flags).c_str());
+    }
+
     return buf;
 }
 

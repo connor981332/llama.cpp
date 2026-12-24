@@ -19,6 +19,9 @@ struct llama_context;
 // llama_kv_cache
 //
 
+// cells that the reservation graphs of a full context assume (0: all of them), see llama_context::admit_probe
+extern thread_local uint32_t llama_kv_reserve_cells;
+
 class llama_kv_cache : public llama_memory_i {
 public:
     struct stream_copy_info {

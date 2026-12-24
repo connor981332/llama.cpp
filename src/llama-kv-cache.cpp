@@ -3269,11 +3269,16 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 // llama_kv_cache_context
 //
 
+thread_local uint32_t llama_kv_reserve_cells = 0;
+
 llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : status(status) {}
 
 llama_kv_cache_context::llama_kv_cache_context(
         llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
     n_kv = kv->get_size();
+    if (llama_kv_reserve_cells != 0) {
+        n_kv = std::min<uint32_t>(n_kv, llama_kv_reserve_cells);
+    }
 
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
     n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
