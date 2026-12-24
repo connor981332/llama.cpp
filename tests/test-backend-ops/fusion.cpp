@@ -1489,12 +1489,12 @@ struct test_depth_mix : public test_case {
     }
 };
 
-struct test_depth_mix_legacy : public test_case {
+// the depth mix followed by the next sublayer's norm: VIEW (one query) -> RMS_NORM -> MUL(w)
+struct test_depth_mix_norm : public test_case {
     const int64_t n, B, Q, T;
     const bool    shared_norm;
     const int64_t cur_pad;
     const int64_t cur_off;
-    const int     tail; // the next sublayer's norm on the output (Q = 1): 1: RESHAPE -> RMS_NORM -> MUL(w), 2: VIEW -> CONT first
 
     std::vector<ggml_tensor *> verify;
 
@@ -1507,12 +1507,12 @@ struct test_depth_mix_legacy : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR8(n, B, Q, T, shared_norm, cur_pad, cur_off, tail);
+        return VARS_TO_STR7(n, B, Q, T, shared_norm, cur_pad, cur_off);
     }
 
-    test_depth_mix_legacy(int64_t n = 2304, int64_t B = 8, int64_t Q = 1, int64_t T = 1, bool shared_norm = false, int64_t cur_pad = 0,
-                    int64_t cur_off = 0, int tail = 0)
-        : n(n), B(B), Q(Q), T(T), shared_norm(shared_norm), cur_pad(cur_pad), cur_off(cur_off), tail(tail) {}
+    test_depth_mix_norm(int64_t n = 2304, int64_t B = 8, int64_t Q = 1, int64_t T = 1, bool shared_norm = false, int64_t cur_pad = 0,
+                    int64_t cur_off = 0)
+        : n(n), B(B), Q(Q), T(T), shared_norm(shared_norm), cur_pad(cur_pad), cur_off(cur_off) {}
 
     double max_nmse_err() override {
         return 5e-4;
@@ -1542,17 +1542,9 @@ struct test_depth_mix_legacy : public test_case {
         ggml_tensor * states  = ggml_concat(ctx, stack, norm, 1);
         ggml_tensor * queries = T == 1 ? query : ggml_repeat(ctx, query, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, Q, T));
         ggml_tensor * scores  = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, states, queries), nullptr, 1.0f/sqrtf((float) n), 0.0f);
-        ggml_tensor * out     = ggml_mul_mat(ctx, scores, ggml_cont(ctx, ggml_transpose(ctx, states)));
+        ggml_tensor * out     = ggml_out_prod(ctx, states, ggml_transpose(ctx, scores));
         ggml_set_name(out, "out");
-        if (tail == 0) {
-            verify.push_back(out);
-            return out;
-        }
-        ggml_tensor * x = out;
-        if (tail == 2) {
-            x = ggml_cont(ctx, ggml_view_3d(ctx, out, out->ne[0], out->ne[1], out->ne[2], out->nb[1], out->nb[2], 0));
-        }
-        x = ggml_reshape_2d(ctx, x, n, T);
+        ggml_tensor * x   = ggml_view_2d(ctx, out, n, T, out->nb[2], (Q - 1)*out->nb[1]);
         ggml_tensor * w   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
         ggml_tensor * res = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-5f), w);
         ggml_set_name(res, "out_norm");
@@ -4570,18 +4562,19 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_rot_fused(1, 64, 4, T, 32, GGML_TYPE_Q8_0, had));
         }
     }
-    // Preserve coverage of the fork's legacy MUL_MAT depth-mix fusion separately
-    // from upstream's OUT_PROD-based model graph.
-    for (int tail : {1, 2}) {
-        for (int64_t B : {2, 4, 8, 12, 16}) test_cases.emplace_back(new test_depth_mix_legacy(2304, B, 1, 1, false, 0, 0, tail));
-        test_cases.emplace_back(new test_depth_mix_legacy(257, 16, 1, 1, false, 0, 0, tail));
-        test_cases.emplace_back(new test_depth_mix_legacy(1001, 7, 1, 4, true, 0, 0, tail));
-        test_cases.emplace_back(new test_depth_mix_legacy(5000, 3, 1, 1, false, 0, 0, tail));
-        test_cases.emplace_back(new test_depth_mix_legacy(2304, 4, 1, 1, true, 0, 0, tail));
-        test_cases.emplace_back(new test_depth_mix_legacy(2304, 4, 1, 3, false, 0, 0, tail));
-        test_cases.emplace_back(new test_depth_mix_legacy(100, 2, 1, 1, false, 0, 0, tail));
-        test_cases.emplace_back(new test_depth_mix_legacy(3000, 3, 1, 2, false, 0, 0, tail));
+    for (int64_t B : { 2, 4, 8, 12, 16 }) {
+        test_cases.emplace_back(new test_depth_mix_norm(2304, B, 1, 1));
     }
+    test_cases.emplace_back(new test_depth_mix_norm(257, 16, 1, 1));
+    test_cases.emplace_back(new test_depth_mix_norm(1001, 7, 1, 4, true));
+    test_cases.emplace_back(new test_depth_mix_norm(5000, 3, 1, 1));
+    test_cases.emplace_back(new test_depth_mix_norm(2304, 4, 1, 1, true));
+    test_cases.emplace_back(new test_depth_mix_norm(2304, 4, 1, 3));
+    test_cases.emplace_back(new test_depth_mix_norm(100, 2, 1, 1));
+    test_cases.emplace_back(new test_depth_mix_norm(3000, 3, 1, 2));
+    // several queries: the norm of one of them is not fused
+    test_cases.emplace_back(new test_depth_mix_norm(2304, 4, 3, 1));
+    test_cases.emplace_back(new test_depth_mix_norm(2304, 4, 3, 2));
     // rows of cur that are not 16 byte aligned
     test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 3, false, 1));
     // rows of cur that are 16 byte apart but start 4 bytes off a 16 byte boundary: the scalar fallback on the base address

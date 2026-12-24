@@ -2,7 +2,7 @@
 
 // Fused depth mix (Inkling 2 block attention residuals), a port of the CUDA kernel (#33060):
 //   states = [stack; rms_norm(cur)] (B + 1 rows of n), p = softmax(scale * (states . query)), dst = p . states
-// One workgroup per (query q, token t). dst is [Q, n, T]. The norm of cur is folded into its dot product and weight.
+// One workgroup per (query q, token t). dst is [n, Q, T]. The norm of cur is folded into its dot product and weight.
 // Reductions use subgroupAdd per subgroup, indexed by gl_SubgroupID, so they hold for any (even varying) subgroup size.
 
 #include "types.glsl"
@@ -133,7 +133,7 @@ void main() {
                     o += w[r] * data_s[sb + r*p.s_s1 + i];
                 }
             }
-            data_d[p.d_off + (t*p.n + i)*p.Q + q] = o;
+            data_d[p.d_off + (t*p.Q + q)*p.n + i] = o;
         }
         return;
     }

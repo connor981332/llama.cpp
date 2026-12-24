@@ -16410,6 +16410,7 @@ void ggml_vk_depth_mix_dispatch_fused(ggml_backend_vk_context * ctx, vk_context&
     pc.tail     = has_tail ? 1 : 0;
     pc.tail_eps = has_tail ? ggml_get_op_params_f32(tail_rms, 0) : 0.0f;
     pc.w_off    = has_tail ? get_misalign_bytes(ctx, tail_w) / sizeof(float) : 0;
+    // dst is [n, Q, T] ([n, T] with the tail)
 
     const uint32_t T = (uint32_t)cur->ne[2];
     // workgroup counts: one per (query, token)
@@ -19449,32 +19450,20 @@ static bool ggml_vk_can_fuse_situ(ggml_backend_vk_context * ctx, const struct gg
     return ggml_is_contiguous(n[9]);
 }
 
-// the norm after a depth mix whose output mm2 is [1, n, T]: [VIEW -> CONT ->] RESHAPE -> RMS_NORM -> MUL(weight [n]);
+// the norm after a depth mix whose output mix is [n, 1, T]: VIEW -> RMS_NORM -> MUL(weight [n]);
 // returns the number of tail nodes starting at k (0 if none)
-static int ggml_vk_depth_mix_norm_tail(const struct ggml_cgraph * cgraph, int k, const ggml_tensor * mm2) {
-    const int64_t n = mm2->ne[1];
-    const int64_t T = mm2->ne[2];
-    const ggml_tensor * prev = mm2;
-    int t = 0;
-    if (k + 5 <= cgraph->n_nodes && cgraph->nodes[k]->op == GGML_OP_VIEW && cgraph->nodes[k + 1]->op == GGML_OP_CONT) {
-        const ggml_tensor * v = cgraph->nodes[k];
-        const ggml_tensor * c = cgraph->nodes[k + 1];
-        // an identity view of mm2 and its copy
-        if (v->src[0] != mm2 || v->view_offs != 0 || !ggml_are_same_shape(v, mm2) || !ggml_is_contiguous(v) ||
-            c->src[0] != v || !ggml_are_same_shape(c, mm2) || c->type != GGML_TYPE_F32) {
-            return 0;
-        }
-        prev = c;
-        t = 2;
-    }
-    if (k + t + 3 > cgraph->n_nodes) {
+static int ggml_vk_depth_mix_norm_tail(const struct ggml_cgraph * cgraph, int k, const ggml_tensor * mix) {
+    if (k + 3 > cgraph->n_nodes) {
         return 0;
     }
-    const ggml_tensor * rs  = cgraph->nodes[k + t];
-    const ggml_tensor * rms = cgraph->nodes[k + t + 1];
-    const ggml_tensor * mul = cgraph->nodes[k + t + 2];
-    if (rs->op != GGML_OP_RESHAPE || rs->src[0] != prev || rs->ne[0] != n || rs->ne[1] != T || rs->ne[2] != 1 || rs->ne[3] != 1 ||
-        rms->op != GGML_OP_RMS_NORM || rms->src[0] != rs || rms->type != GGML_TYPE_F32 ||
+    const int64_t n = mix->ne[0];
+    const int64_t T = mix->ne[2];
+    const ggml_tensor * view = cgraph->nodes[k];
+    const ggml_tensor * rms  = cgraph->nodes[k + 1];
+    const ggml_tensor * mul  = cgraph->nodes[k + 2];
+    if (view->op != GGML_OP_VIEW || view->src[0] != mix || view->view_offs != mix->view_offs || view->type != GGML_TYPE_F32 ||
+        view->ne[0] != n || view->ne[1] != T || view->ne[2] != 1 || view->ne[3] != 1 || view->nb[1] != mix->nb[2] ||
+        rms->op != GGML_OP_RMS_NORM || rms->src[0] != view || rms->type != GGML_TYPE_F32 ||
         mul->op != GGML_OP_MUL || (mul->src[0] != rms && mul->src[1] != rms)) {
         return 0;
     }
@@ -19483,7 +19472,7 @@ static int ggml_vk_depth_mix_norm_tail(const struct ggml_cgraph * cgraph, int k,
         mul->type != GGML_TYPE_F32 || !ggml_are_same_shape(mul, rms) || !ggml_is_contiguous(mul)) {
         return 0;
     }
-    return t + 3;
+    return 3;
 }
 
 // returns the number of fused nodes (0 if no match); port of the CUDA matcher (#33060)
@@ -19518,25 +19507,24 @@ static int ggml_vk_can_fuse_depth_mix(ggml_backend_vk_context * ctx, const struc
         }
     }
     const ggml_tensor * rep = has_rep ? cgraph->nodes[j + 1] : nullptr;
-    const ggml_tensor * mm1 = cgraph->nodes[i + n - 5];
-    const ggml_tensor * sm  = cgraph->nodes[i + n - 4];
-    const ggml_tensor * tr  = cgraph->nodes[i + n - 3];
-    const ggml_tensor * ct  = cgraph->nodes[i + n - 2];
-    const ggml_tensor * mm2 = cgraph->nodes[i + n - 1];
+    const ggml_tensor * mm1 = cgraph->nodes[i + n - 4];
+    const ggml_tensor * sm  = cgraph->nodes[i + n - 3];
+    const ggml_tensor * tr  = cgraph->nodes[i + n - 2];
+    const ggml_tensor * mix = cgraph->nodes[i + n - 1];
 
     const ggml_tensor * stack = cc->src[0];
     const ggml_tensor * cur   = has_norm ? node->src[0] : cc->src[1];
     const ggml_tensor * query = has_rep ? rep->src[0] : mm1->src[1];
 
     if (mm1->src[0] != cc || mm1->src[1] != (has_rep ? rep : query) || sm->src[0] != mm1 || sm->src[1] || sm->src[2] ||
-        ggml_get_op_params_f32(sm, 1) != 0.0f || tr->src[0] != cc || ct->src[0] != tr || mm2->src[0] != sm || mm2->src[1] != ct) {
+        ggml_get_op_params_f32(sm, 1) != 0.0f || tr->src[0] != sm || mix->src[0] != cc || mix->src[1] != tr) {
         return 0;
     }
     const int64_t ne = cur->ne[0];
     const int64_t T  = cur->ne[2];
     const int64_t B  = stack->ne[1];
     const int64_t Q  = query->ne[1];
-    for (const ggml_tensor * t : { stack, cur, query, cc, mm1, sm, mm2 }) {
+    for (const ggml_tensor * t : { stack, cur, query, cc, mm1, sm, mix }) {
         if (t->type != GGML_TYPE_F32) {
             return 0;
         }
@@ -19544,11 +19532,11 @@ static int ggml_vk_can_fuse_depth_mix(ggml_backend_vk_context * ctx, const struc
     if (cur->nb[0] != sizeof(float) || cur->ne[1] != 1 || cur->ne[3] != 1 || !ggml_is_contiguous(stack) ||
         stack->ne[0] != ne || stack->ne[2] != T || stack->ne[3] != 1 || B < 1 || B > 16 ||
         !ggml_is_contiguous(query) || query->ne[0] != ne || query->ne[2] != 1 || query->ne[3] != 1 || (!has_rep && T != 1) ||
-        mm2->ne[0] != Q || mm2->ne[1] != ne || mm2->ne[2] != T || !ggml_is_contiguous(mm2) || T > 65535 || Q > 65535) {
+        mix->ne[0] != ne || mix->ne[1] != Q || mix->ne[2] != T || !ggml_is_contiguous(mix) || T > 65535 || Q > 65535) {
         return 0;
     }
-    // the next sublayer's norm: [VIEW -> CONT ->] RESHAPE -> RMS_NORM -> MUL(weight) on the mixed vector (one query)
-    const int tail = Q == 1 ? ggml_vk_depth_mix_norm_tail(cgraph, i + n, mm2) : 0;
+    // the next sublayer's norm: VIEW -> RMS_NORM -> MUL(weight) on the mixed vector (one query)
+    const int tail = Q == 1 ? ggml_vk_depth_mix_norm_tail(cgraph, i + n, mix) : 0;
     if (tail > 0) {
         std::vector<ggml_op> all(ops.begin(), ops.end());
         for (int k = 0; k < tail; ++k) {
@@ -19827,7 +19815,14 @@ static int ggml_vk_can_fuse_loop_ctrl(ggml_backend_vk_context * ctx, const struc
     ggml_tensor * const * nd = cgraph->nodes + ic;
 
     const ggml_tensor * cc = nd[0];
-    if (ggml_get_op_params_i32(cc, 0) != 1 || cc->src[0]->op != GGML_OP_RESHAPE || cc->src[1]->op != GGML_OP_RESHAPE) {
+    // RESHAPE(x), or a VIEW of x with x's row stride
+    auto const & is_rows = [](const ggml_tensor * x3) {
+        const ggml_tensor * x = x3->src[0];
+        return x3->op == GGML_OP_RESHAPE ||
+               (x3->op == GGML_OP_VIEW && x != nullptr && x3->type == x->type && x3->view_offs == x->view_offs && x3->ne[0] == x->ne[0] && x3->ne[1] == 1 &&
+                x3->ne[2] == x->ne[1] && x3->ne[3] == 1 && x3->nb[0] == x->nb[0] && x3->nb[2] == x->nb[1]);
+    };
+    if (ggml_get_op_params_i32(cc, 0) != 1 || !is_rows(cc->src[0]) || !is_rows(cc->src[1])) {
         return 0;
     }
     const ggml_tensor * cur  = cc->src[0]->src[0];
@@ -19855,7 +19850,10 @@ static int ggml_vk_can_fuse_loop_ctrl(ggml_backend_vk_context * ctx, const struc
     const int64_t T    = cur->ne[1];
     const int64_t rank = wd->ne[1];
 
-    if (T > GGML_VK_LOOP_CTRL_MAX_TOKENS || !ggml_is_contiguous(cur) || !ggml_is_contiguous(msg) || !ggml_are_same_shape(cur, msg) ||
+    auto const & has_rows = [](const ggml_tensor * x) {
+        return x->nb[0] == sizeof(float) && x->nb[1] % sizeof(float) == 0;
+    };
+    if (T > GGML_VK_LOOP_CTRL_MAX_TOKENS || !has_rows(cur) || !has_rows(msg) || !ggml_are_same_shape(cur, msg) ||
         cur->ne[2] != 1 || cur->ne[3] != 1 || !ggml_are_same_shape(cur, dst) || !ggml_is_contiguous(dst) ||
         !ggml_is_contiguous(down) || down->ne[0] != rank || down->ne[1] != T || rank > 256) {
         return 0;
@@ -19921,7 +19919,7 @@ static int ggml_vk_can_fuse_loop_ctrl(ggml_backend_vk_context * ctx, const struc
     // memory: the gate is written by the first kernel while it reads cur and msg, so it overlaps nothing it reads;
     // dst may be exactly cur when cur is read directly (each thread of the second kernel reads its element first),
     // otherwise it overlaps none of the inputs
-    const bool in_place = cur_src == cur && ggml_vk_same_range(cur, dst);
+    const bool in_place = cur_src == cur && ggml_is_contiguous(cur) && ggml_vk_same_range(cur, dst);
     for (const ggml_tensor * in : { cur_src, msg_src, wd, wf, wg }) {
         if (ggml_vk_tensors_overlap(down, in, false)) {
             return 0;
@@ -20524,7 +20522,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             vk_moe_fusion moe = VK_MOE_NONE;
             vk_moe_down_sum moe_ds;
             const int moe_n = ggml_vk_moe_pattern(cgraph, i, moe, moe_ds);
-            const bool moe_ok = moe_n > 0 && ggml_vk_moe_tensors_ok(ctx, cgraph, i, moe_n, moe, moe_ds);
+            // GGML_VK_MOE_FUSE: mask of the fused MoE kernels to use (1: gate + up, 2: down + sum)
+            static const int moe_mask = getenv("GGML_VK_MOE_FUSE") ? atoi(getenv("GGML_VK_MOE_FUSE")) : -1;
+            // Alchemist: with NVFP4 weights the fused down + sum loses to MUL_MAT_ID_MUL + MULTI_ADD (Inkling 2 tg128 38.0 vs 41.4 tok/s)
+            const bool moe_wanted = moe_mask >= 0 ? (moe_mask & (moe == VK_MOE_GATE_UP ? 1 : 2)) != 0 :
+                !(moe == VK_MOE_DOWN_SUM && ggml_vk_intel_alchemist(ctx->device) &&
+                  cgraph->nodes[i]->src[0]->type == GGML_TYPE_NVFP4);
+            const bool moe_ok = moe_n > 0 && moe_wanted && ggml_vk_moe_tensors_ok(ctx, cgraph, i, moe_n, moe, moe_ds);
             // Generated epilogues take precedence over the hand-written fusions they overlap with, except the MoE kernels.
             // An epilogue on the first expert mat-vec would take the chain that the MoE kernel fuses as a whole.
             const bool fused_epilogue = !moe_ok && ggml_vk_fuse_epilogue(ctx, cgraph, i);
@@ -20782,8 +20786,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
         // Check whether fusion would overwrite src operands while they're still in use.
         // If so, disable fusion.
-        // A generated epilogue checked its overlaps when it was found.
-        if (ctx->num_additional_fused_ops && !ctx->epilogue) {
+        // A generated epilogue checked its overlaps when it was found. So did the short conv: the check below would reject it, because
+        // the source of its state cell VIEW is the whole state tensor, which contains the cell that the fusion writes.
+        if (ctx->num_additional_fused_ops && !ctx->epilogue && !ctx->fused_short_conv) {
             // There are up to two output nodes - topk_moe has two.
             uint64_t bits = ctx->fused_ops_write_mask & ~(1ull << ctx->num_additional_fused_ops);
             ggml_tensor *output_nodes[2] {};
@@ -21080,12 +21085,10 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
 
         // fused chains with independent branches or views inside (situ, depth mix): protect all of their nodes from both passes below
         auto const &in_protected_pattern = [&](int n) -> bool {
-            // the depth mix has parallel branches (MUL_MAT and TRANSPOSE -> CONT) and a view
+            // the depth mix has a view inside and its CONCAT feeds two nodes
             const ggml_op op = graph->nodes[n]->op;
             for (const auto * pat : { &situ_pattern,
-                                      &depth_mix_norm_rep_tail_vc_pattern, &depth_mix_norm_rep_tail_r_pattern, &depth_mix_norm_tail_vc_pattern,
-                                      &depth_mix_norm_tail_r_pattern, &depth_mix_rep_tail_vc_pattern, &depth_mix_rep_tail_r_pattern,
-                                      &depth_mix_tail_vc_pattern, &depth_mix_tail_r_pattern,
+                                      &depth_mix_norm_rep_tail_pattern, &depth_mix_norm_tail_pattern, &depth_mix_rep_tail_pattern, &depth_mix_tail_pattern,
                                       &depth_mix_norm_rep_pattern, &depth_mix_norm_pattern, &depth_mix_rep_pattern, &depth_mix_pattern,
                                       &short_conv_res_pattern, &short_conv_pattern, &short_conv_taps_pattern,
                                       &loop_ctrl_both_pattern, &loop_ctrl_msg_pattern, &loop_ctrl_pattern }) {
@@ -21230,10 +21233,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             continue;
         }
         // the depth mix with the following norm first (longest patterns first)
-        if ((keep_pattern(depth_mix_norm_rep_tail_vc_pattern) || keep_pattern(depth_mix_norm_rep_tail_r_pattern) ||
-             keep_pattern(depth_mix_norm_tail_vc_pattern) || keep_pattern(depth_mix_norm_tail_r_pattern) ||
-             keep_pattern(depth_mix_rep_tail_vc_pattern) || keep_pattern(depth_mix_rep_tail_r_pattern) ||
-             keep_pattern(depth_mix_tail_vc_pattern) || keep_pattern(depth_mix_tail_r_pattern))) {
+        if (keep_pattern(depth_mix_norm_rep_tail_pattern) || keep_pattern(depth_mix_norm_tail_pattern) ||
+            keep_pattern(depth_mix_rep_tail_pattern) || keep_pattern(depth_mix_tail_pattern)) {
             continue;
         }
         if (keep_pattern(depth_mix_norm_rep_pattern) || keep_pattern(depth_mix_norm_pattern) ||
