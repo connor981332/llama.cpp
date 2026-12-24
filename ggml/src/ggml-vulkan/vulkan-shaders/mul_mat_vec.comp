@@ -10,7 +10,7 @@
 // Decode the E2M1 values and UE4M3 scales with a few ALU ops instead of the shared-memory tables (set on Intel
 // Alchemist). Drops the per-workgroup table fill and its barrier, and one shared-memory load per value.
 // Exact only where fp16 denormals are kept (ANV can't flush them: shaderDenormFlushToZeroFloat16 = false).
-layout (constant_id = 3) const bool NVFP4_ALU_DECODE = false;
+layout (constant_id = 4) const bool NVFP4_ALU_DECODE = false;
 #define NVFP4_ALU_DECODE_SC
 #endif
 #endif
