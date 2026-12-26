@@ -5044,6 +5044,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     // The grouped path compacts the picks with subgroup ballots over full subgroups. supports_op keeps every access
     // in bounds, so robustness is not needed.
+    ggml_vk_create_pipeline(device, device->pipeline_hot_call, "hot_call", hot_call_len, hot_call_data, "main", 6, sizeof(vk_op_hot_call_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_hot_add, "hot_add", hot_add_len, hot_add_data, "main", 2, sizeof(vk_op_hot_add_push_constants), {256, 1, 1}, {}, 1);
     if (device->subgroup_basic && device->subgroup_ballot && device->subgroup_require_full_support && top_k_mask_wg == vk_top_k_rows_wg) {
         ggml_vk_create_pipeline(device, device->pipeline_top_k_rows[0], "top_k_rows_i32", top_k_rows_i32_len, top_k_rows_i32_data, "main", 6, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {vk_top_k_rows_wg, vk_top_k_rows_max_top}, 1, true, true);
         ggml_vk_create_pipeline(device, device->pipeline_top_k_rows[1], "top_k_rows_f16", top_k_rows_f16_len, top_k_rows_f16_data, "main", 6, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {vk_top_k_rows_wg, vk_top_k_rows_max_top}, 1, true, true);
@@ -9912,6 +9914,205 @@ static void ggml_vk_top_k_rows(ggml_backend_vk_context * ctx, vk_context& subctx
 
     if (n_group > 1) {
         ctx->prealloc_x_need_sync = true;
+    }
+}
+
+// Split MoE layers (see ggml_hot_call)
+
+static bool ggml_vk_is_hot_op(const ggml_tensor * op, const char * name) {
+    const char * id = ggml_internal_op_id(op);
+    return id != nullptr && strcmp(id, name) == 0;
+}
+
+static bool ggml_vk_hot_env(const char * name) {
+    const char * v = getenv(name);
+    return v != nullptr && atoi(v) != 0;
+}
+
+// debug: the device waits for the host before it starts its own experts
+static const bool vk_hot_serial = ggml_vk_hot_env("GGML_VK_HOT_SERIAL");
+static const bool vk_hot_trace  = ggml_vk_hot_env("GGML_VK_HOT_TRACE");
+
+static int64_t ggml_vk_hot_now() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static void ggml_vk_hot_thread(vk_device device, vk_hot_service * hot) {
+    std::vector<std::pair<ggml_hot_call *, vk_hot_events *>> calls;
+    while (true) {
+        {
+            std::unique_lock<std::mutex> lock(hot->mutex);
+            hot->cv.wait(lock, [&] { return hot->stop || !hot->queue.empty(); });
+            if (hot->stop) {
+                return;
+            }
+            calls.swap(hot->queue);
+        }
+        for (auto & [call, ev] : calls) {
+            uint32_t spins = 0;
+            while (device->device.getEventStatus(ev->ready) != vk::Result::eEventSet) {
+                YIELD();
+                if ((++spins & 0xfff) == 0 && (device->device_lost || hot->stop)) {
+                    return;
+                }
+            }
+            device->device.resetEvent(ev->ready);
+            call->t_ready = ggml_vk_hot_now();
+            call->fn(call->user);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            device->device.setEvent(ev->done);
+            // the event can be in write-combined memory
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            call->t_done = ggml_vk_hot_now();
+        }
+        calls.clear();
+    }
+}
+
+static vk_hot_events & ggml_vk_hot_get_events(ggml_backend_vk_context * ctx, ggml_hot_call * call) {
+    if (!ctx->hot) {
+        ctx->hot = std::make_unique<vk_hot_service>();
+        ctx->hot->thread = std::thread(ggml_vk_hot_thread, ctx->device, ctx->hot.get());
+    }
+    auto it = ctx->hot->events.find(call);
+    if (it == ctx->hot->events.end()) {
+        vk_hot_events ev;
+        ev.ready = ctx->device->device.createEvent({});
+        ev.done  = ctx->device->device.createEvent({});
+        if (vk_hot_trace) {
+            ev.queries = ctx->device->device.createQueryPool({ {}, vk::QueryType::eTimestamp, 4 });
+            ctx->device->device.resetQueryPool(ev.queries, 0, 4);
+        }
+        it = ctx->hot->events.emplace(call, ev).first;
+    }
+    return it->second;
+}
+
+// queue the calls of a graph for the thread, before any of it is submitted
+static void ggml_vk_hot_begin(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph) {
+    static const bool enabled = getenv("LLAMA_HOT") != nullptr;
+    if (!enabled) {
+        return;
+    }
+    std::vector<std::pair<ggml_hot_call *, vk_hot_events *>> calls;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        if (cgraph->nodes[i]->op == GGML_OP_CUSTOM && ggml_vk_is_hot_op(cgraph->nodes[i], "ggml_internal_hot_call")) {
+            ggml_hot_call * call = ggml_get_hot_call(cgraph->nodes[i]);
+            vk_hot_events & ev = ggml_vk_hot_get_events(ctx, call);
+            if (vk_hot_trace && ev.n++ > 0) {
+                // the previous run of this call: the caller waited for it to read its output
+                uint64_t ts[4];
+                if (ctx->device->device.getQueryPoolResults(ev.queries, 0, 4, sizeof(ts), ts, 8, vk::QueryResultFlagBits::e64) == vk::Result::eSuccess) {
+                    const double period = ctx->device->properties.limits.timestampPeriod;
+                    fprintf(stderr, "HOT %p hits %.1f wait %.1f add %.1f host %.1f\n", (void *) call->user, (ts[1] - ts[0])*period/1e3,
+                            (ts[2] - ts[1])*period/1e3, (ts[3] - ts[2])*period/1e3, (call->t_done - call->t_ready)/1e3);
+                }
+            }
+            calls.push_back({ call, &ev });
+        }
+    }
+    if (!calls.empty()) {
+        {
+            std::lock_guard<std::mutex> lock(ctx->hot->mutex);
+            ctx->hot->queue.insert(ctx->hot->queue.end(), calls.begin(), calls.end());
+        }
+        ctx->hot->cv.notify_one();
+    }
+}
+
+static void ggml_vk_hot_free(ggml_backend_vk_context * ctx) {
+    if (!ctx->hot) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(ctx->hot->mutex);
+        ctx->hot->stop = true;
+    }
+    ctx->hot->cv.notify_one();
+    ctx->hot->thread.join();
+    for (auto & [call, ev] : ctx->hot->events) {
+        ctx->device->device.destroyEvent(ev.ready);
+        ctx->device->device.destroyEvent(ev.done);
+        if (ev.queries) {
+            ctx->device->device.destroyQueryPool(ev.queries);
+        }
+    }
+    ctx->hot.reset();
+}
+
+static vk_subbuffer ggml_vk_hot_region(ggml_backend_vk_context * ctx, const ggml_hot_call * call) {
+    vk_buffer buf;
+    size_t offset;
+    ggml_vk_host_get(ctx->device, call->base, buf, offset);
+    GGML_ASSERT(buf != nullptr && "the host region of a split MoE layer must be pinned");
+    return { buf, offset, call->size };
+}
+
+static void ggml_vk_hot_wait(vk_context & subctx, vk_hot_events & ev) {
+    const auto compute = vk::PipelineStageFlagBits::eComputeShader;
+    subctx->s->buffer->buf.waitEvents({ ev.done }, vk::PipelineStageFlagBits::eHost, compute,
+        { { vk::AccessFlagBits::eHostWrite, vk::AccessFlagBits::eShaderRead } }, {}, {});
+    subctx->s->buffer->buf.resetEvent(ev.done, compute);
+}
+
+static void ggml_vk_hot_op(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
+    ggml_hot_call * call = ggml_get_hot_call(dst);
+    vk_hot_events & ev = ggml_vk_hot_get_events(ctx, call);
+    const vk_subbuffer region = ggml_vk_hot_region(ctx, call);
+    auto & buf = subctx->s->buffer->buf;
+    const auto compute = vk::PipelineStageFlagBits::eComputeShader;
+
+    if (ggml_vk_is_hot_op(dst, "ggml_internal_hot_call")) {
+        const ggml_tensor * ids = dst->src[0];
+        const ggml_tensor * map = dst->src[1];
+        const ggml_tensor * x   = dst->src[2];
+        const ggml_tensor * w   = dst->src[3];
+        const uint32_t n_embd = x->ne[0];
+        const uint32_t n_tok  = ids->ne[1];
+        const vk_op_hot_call_push_constants pc = {
+            (uint32_t) ids->ne[0], n_tok, n_embd, (uint32_t) (ids->nb[1]/4), (uint32_t) (ggml_nelements(x)/n_tok), (uint32_t) (w->nb[2]/4),
+            (uint32_t) (call->off_ids/4), (uint32_t) (call->off_w/4), (uint32_t) (call->off_x/4),
+        };
+        vk_pipeline pipeline = ctx->device->pipeline_hot_call;
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { ggml_vk_tensor_subbuffer(ctx, ids), ggml_vk_tensor_subbuffer(ctx, map),
+            ggml_vk_tensor_subbuffer(ctx, x), ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, dst), region }, pc,
+            { 256 + n_embd*n_tok, 1, 1 });
+        buf.pipelineBarrier(compute, compute | vk::PipelineStageFlagBits::eHost, {},
+            { { vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eHostRead } }, {}, {});
+        if (vk_hot_trace) {
+            buf.resetQueryPool(ev.queries, 0, 4);
+            buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ev.queries, 0);
+        }
+        buf.setEvent(ev.ready, compute);
+        if (vk_hot_serial) {
+            // ANV applies the flush of the barrier above at the next dispatch, not before the event: without one the host never gets the
+            // arguments. Otherwise the dispatches of the experts follow.
+            vk_pipeline flush = ctx->device->pipeline_hot_add;
+            ggml_pipeline_request_descriptor_sets(ctx, flush, 1);
+            ggml_vk_dispatch_pipeline(ctx, subctx, flush, { ggml_vk_tensor_subbuffer(ctx, dst), region }, vk_op_hot_add_push_constants{ 0, 0 }, { 1, 1, 1 });
+            ggml_vk_hot_wait(subctx, ev);
+        }
+        return;
+    }
+
+    // the caller has put a barrier before this op, because it reads the sum in place
+    if (vk_hot_trace) {
+        buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ev.queries, 1);
+    }
+    if (!vk_hot_serial) {
+        ggml_vk_hot_wait(subctx, ev);
+    }
+    if (vk_hot_trace) {
+        buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ev.queries, 2);
+    }
+    const uint32_t n = ggml_nelements(dst);
+    vk_pipeline pipeline = ctx->device->pipeline_hot_add;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { ggml_vk_tensor_subbuffer(ctx, dst), region },
+        vk_op_hot_add_push_constants{ n, (uint32_t) (call->off_out/4) }, { n, 1, 1 });
+    if (vk_hot_trace) {
+        buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ev.queries, 3);
     }
 }
 
@@ -17844,6 +18045,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         break;
 
     case GGML_OP_CUSTOM:
+        if (ggml_vk_is_hot_op(node, "ggml_internal_hot_call") || ggml_vk_is_hot_op(node, "ggml_internal_hot_add")) {
+            ggml_vk_hot_op(ctx, compute_ctx, node);
+            break;
+        }
         GGML_ASSERT(ggml_vk_is_top_k_rows(node));
         ggml_vk_top_k_rows(ctx, compute_ctx, node);
 
@@ -18042,6 +18247,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ctx->compute_ctx.reset();
     // wait for any pending command buffers to finish
     ggml_vk_synchronize(ctx);
+    ggml_vk_hot_free(ctx);
 
     ggml_vk_graph_cleanup(ctx);
 
@@ -20302,6 +20508,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     // closed when the function returns
     ggml_vk_debug_label queue_dbg(ctx->device->compute_queue->handle.get(), "ggml_backend_vk_graph_compute");
 
+    ggml_vk_hot_begin(ctx, cgraph);
+
     // decide whether to replay a captured graph, capture this one, or record it normally
     vk_cached_graph * cached = nullptr;
     bool vk_graph_replay = false;
@@ -22453,6 +22661,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
         case GGML_OP_CUSTOM:
             {
+                if (ggml_vk_is_hot_op(op, "ggml_internal_hot_call") || ggml_vk_is_hot_op(op, "ggml_internal_hot_add")) {
+                    return true;
+                }
                 // Only the internal op ggml_internal_top_k_rows. Its builder checks the types, n_group and the grouped
                 // list size.
                 if (!ggml_vk_is_top_k_rows(op) || device->pipeline_top_k_rows[0] == nullptr) {

@@ -346,6 +346,14 @@ struct vk_op_top_k_mask_push_constants {
     uint32_t d_offset;
 };
 
+struct vk_op_hot_call_push_constants {
+    uint32_t n_used, n_tok, n_embd, ids_stride, x_stride, w_stride, off_ids, off_w, off_x;
+};
+
+struct vk_op_hot_add_push_constants {
+    uint32_t n, off_out;
+};
+
 struct vk_op_top_k_rows_push_constants {
     uint32_t n_res;
     uint32_t n_kv;

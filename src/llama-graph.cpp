@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-hot.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
@@ -1803,6 +1804,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
+    hot              (params.hot),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
@@ -2010,13 +2012,13 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     // the experts in the MoE cache are selected by their slots
     ggml_tensor * res = slots == nullptr ?
         ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
-        ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w, il) : w, cur_mm, slots,
+        ggml_mul_mat_id_ext(ctx0, cached ? (moe_cache ? moe_cache->get_experts(w, il) : hot->bank(w)) : w, cur_mm, slots,
             w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT, il) : w_s) : nullptr,
             x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT,  il) : x_s) : nullptr);
 
     set_prec_mm_id(res, w);
 
-    if (slots != nullptr && cached) {
+    if (slots != nullptr && cached && moe_cache) {
         moe_cache->set_matmul_backend(*this, res, w, il);
     }
 
@@ -2625,6 +2627,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
 
+    // the hot experts are on the device and the host computes the others meanwhile (see llama_hot)
+    ggml_tensor * hot_call = nullptr;
+    if (hot != nullptr && moe_cache == nullptr && hot->active(*this, il) && type_op == LLM_FFN_SILU && gate_exps && up_exps && !gate_up_exps &&
+        !up_exps_b && !gate_exps_b && !down_exps_b && !weight_before_ffn && !post_exp_norm && n_tokens > 0) {
+        hot_call = hot->build_call(*this, il, selected_experts, cur, weights);
+        ggml_build_forward_expand(gf, hot_call);
+    }
+
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
     if (weight_before_ffn) {
@@ -2786,7 +2796,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     };
 
     ggml_tensor * experts = cache.slots == nullptr ?
-        build_experts(cur, selected_experts, nullptr, true) :
+        build_experts(cur, selected_experts, hot_call, true) :
         moe_cache->build_experts(*this, cache, cur, selected_experts,
                 [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
                     return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
@@ -2848,6 +2858,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (n_expert_used_il == 1) {
         // avoid returning a non-contiguous tensor
         moe_out = ggml_cont(ctx0, moe_out);
+    }
+
+    if (hot_call != nullptr) {
+        moe_out = hot->build_add(*this, moe_out, hot_call);
     }
 
     cb(moe_out, "ffn_moe_out", il);

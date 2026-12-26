@@ -239,6 +239,28 @@ struct ggml_custom_op_params {
     void           * userdata;
 };
 
+// Research: a MoE layer whose experts are split between a device and the host, without leaving the graph of the device.
+// ggml_internal_hot_call: srcs ids [n_used, n_tok] I32, map [n_expert] I32, x [n_embd, n_tok], weights [1, n_used, n_tok]; the result is
+//   the slots of the ids (-1: host). The device leaves ids, weights and x in the host region, then a thread of the backend calls fn(user).
+// ggml_internal_hot_add: src0 the sum of the experts of the device [n_embd, n_tok], src1 the result of the call. In place, the device waits
+//   for the return of fn and adds the sum that it left in the region.
+// Both have the pointer to this struct after GGML_INTERNAL_OP_PARAMS.
+struct ggml_hot_call {
+    void (*fn)(void * user);
+    void * user;
+    void * base;     // the host region, in a host buffer of the device
+    size_t size;
+    size_t off_ids, off_w, off_x, off_out; // bytes
+    // written by the backend in trace mode, ns: host clock at the signal of the device and at the return of fn
+    int64_t t_ready, t_done;
+};
+
+static inline struct ggml_hot_call * ggml_get_hot_call(const struct ggml_tensor * t) {
+    struct ggml_hot_call * res;
+    memcpy(&res, (const char *) t->op_params + sizeof(int32_t)*GGML_INTERNAL_OP_PARAMS, sizeof(res));
+    return res;
+}
+
 // the id of an internal op (see ggml_custom_4d), NULL for any other node
 static inline const char * ggml_internal_op_id(const struct ggml_tensor * tensor) {
     if (tensor->op != GGML_OP_CUSTOM) {

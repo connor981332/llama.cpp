@@ -1,0 +1,21 @@
+#version 450
+
+// The end of a split MoE layer: adds the weighted sum that the host left in host memory (see ggml_hot_call), in place.
+
+layout (local_size_x = 256) in;
+
+layout (push_constant) uniform parameter
+{
+    uint n;
+    uint off_out;
+} p;
+
+layout (binding = 0) buffer D {float data_d[];};
+layout (binding = 1) readonly buffer H {float data_host[];};
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i < p.n) {
+        data_d[i] += data_host[p.off_out + i];
+    }
+}

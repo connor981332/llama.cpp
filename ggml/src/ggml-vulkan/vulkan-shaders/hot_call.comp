@@ -1,0 +1,45 @@
+#version 450
+
+// The start of a MoE layer whose experts are split between the device and the host (see ggml_hot_call):
+// workgroup 0 writes the slot of each selected expert (-1: computed by the host) and leaves the selected experts and their
+// weights in host memory, the other workgroups copy the input of the experts there.
+
+layout (local_size_x = 256) in;
+
+layout (push_constant) uniform parameter
+{
+    uint n_used;
+    uint n_tok;
+    uint n_embd;
+    uint ids_stride;
+    uint x_stride;
+    uint w_stride;
+    uint off_ids; // in 32-bit words of the host region
+    uint off_w;
+    uint off_x;
+} p;
+
+layout (binding = 0) readonly  buffer I {int   data_ids[];};
+layout (binding = 1) readonly  buffer M {int   data_map[];};
+layout (binding = 2) readonly  buffer X {uint  data_x[];};
+layout (binding = 3) readonly  buffer W {uint  data_w[];};
+layout (binding = 4) writeonly buffer S {int   data_slots[];};
+layout (binding = 5) writeonly buffer H {uint  data_host[];};
+
+void main() {
+    if (gl_WorkGroupID.x == 0) {
+        for (uint i = gl_LocalInvocationID.x; i < p.n_used * p.n_tok; i += gl_WorkGroupSize.x) {
+            const uint t = i / p.n_used;
+            const uint k = i % p.n_used;
+            const int  e = data_ids[t * p.ids_stride + k];
+            data_slots[i] = data_map[e];
+            data_host[p.off_ids + i] = uint(e);
+            data_host[p.off_w   + i] = data_w[t * p.w_stride + k];
+        }
+        return;
+    }
+    const uint i = (gl_WorkGroupID.x - 1) * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+    if (i < p.n_embd * p.n_tok) {
+        data_host[p.off_x + i] = data_x[(i / p.n_embd) * p.x_stride + i % p.n_embd];
+    }
+}

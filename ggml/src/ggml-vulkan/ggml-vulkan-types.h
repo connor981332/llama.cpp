@@ -1208,6 +1208,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     vk_pipeline pipeline_top_k_rows[3]; // I32 list, F16 mask, F32 mask
+    vk_pipeline pipeline_hot_call, pipeline_hot_add;
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
     vk_pipeline pipeline_im2col_f32, pipeline_im2col_f32_f16;
     vk_pipeline pipeline_im2col_3d_f32, pipeline_im2col_3d_f32_f16;
@@ -1616,8 +1617,28 @@ struct vk_cached_graph {
     uint64_t destroy_count_at_capture = 0;
 };
 
+// The calls of split MoE layers (see ggml_hot_call). A thread waits for the device to signal each call of the submitted graphs in order,
+// calls the host and signals the device, which waits inside its command buffer.
+struct vk_hot_events {
+    vk::Event ready; // set by the device, reset by the host
+    vk::Event done;  // set by the host, reset by the device
+    vk::QueryPool queries; // trace mode
+    uint64_t n = 0, ns_hits = 0, ns_wait = 0, ns_add = 0;
+};
+
+struct vk_hot_service {
+    std::unordered_map<ggml_hot_call *, vk_hot_events> events;
+    std::vector<std::pair<ggml_hot_call *, vk_hot_events *>> queue;
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::thread thread;
+    bool stop = false;
+};
+
 struct ggml_backend_vk_context {
     std::string name;
+
+    std::unique_ptr<vk_hot_service> hot;
 
     vk_device device;
 
