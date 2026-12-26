@@ -150,6 +150,11 @@ struct llama_hot::impl {
         std::vector<int32_t> slots; // of each expert, -1: host
         std::vector<int32_t> hot;   // the experts of the slots, ascending
         std::vector<uint64_t> count;
+        // balanced batches
+        ggml_tensor * host_map = nullptr;                                  // host weight, so that the scheduler starts a split at its reader
+        ggml_tensor * t_ids = nullptr, * t_x = nullptr, * t_w = nullptr;   // of the last graph built
+        std::vector<int32_t> plan;                                         // e: on the device, -1: host or not used
+        bool planned = false;
     };
     // the call of a layer for a number of tokens
     struct part {
@@ -170,6 +175,11 @@ struct llama_hot::impl {
     std::map<std::pair<int, int>, std::unique_ptr<part>> parts;
     int64_t n_embd = 0, n_ff = 0, n_expert = 0, n_used = 0;
     int max_tokens;
+    int max_balanced = 0;
+    ggml_context_ptr ctx_host;
+    ggml_backend_buffer_ptr buf_host;
+    double us_pair = 11.0, us_upload = 0; // cost of an expert for one token on the host, and of the upload of an expert
+    uint64_t n_bal = 0, n_bal_up = 0, n_bal_host = 0, n_bal_pairs = 0, n_bal_pairs_host = 0;
     std::unique_ptr<hot_pool> pool;
     bool pinned = false;
 
@@ -238,6 +248,10 @@ struct llama_hot::impl {
 
     static void serve_fn(void * user) {
         part * p = (part *) user;
+        if (p->call.no_call) {
+            p->self->serve(*p);
+            return;
+        }
         p->self->wait_args(*p);
         p->self->serve(*p);
         p->self->clear_args(*p);
@@ -258,6 +272,12 @@ struct llama_hot::impl {
             for (int k = 0; k < n_used; ++k) {
                 const int32_t e = ids[t*n_used + k];
                 GGML_ASSERT(e >= 0 && e < n_expert);
+                if (p.call.no_call) {
+                    if (l.plan[e] < 0) {
+                        todo.push_back({ t, e, w[t*n_used + k] });
+                    }
+                    continue;
+                }
                 l.count[e]++;
                 if (l.slots[e] < 0) {
                     todo.push_back({ t, e, w[t*n_used + k] });
@@ -280,11 +300,13 @@ struct llama_hot::impl {
             }
         }
         groups.push_back(todo.size());
-        n_calls++;
-        n_ids += p.n_tok*n_used;
-        n_miss += todo.size();
+        if (!p.call.no_call) {
+            n_calls++;
+            n_ids += p.n_tok*n_used;
+            n_miss += todo.size();
+        }
         if (todo.empty()) {
-            n_calls_hit++;
+            n_calls_hit += !p.call.no_call;
             memset(j_out, 0, sizeof(float)*n_embd*p.n_tok);
             return;
         }
@@ -309,7 +331,13 @@ struct llama_hot::impl {
         }
         quantize_x = tx->from_float;
         pool->run([](void * a, int ith) { ((impl *) a)->work(ith); }, this);
-        ns_cpu += (ggml_time_us() - t0)*1000;
+        if (p.call.no_call) {
+            if (todo.size() >= 64) {
+                us_pair = 0.9*us_pair + 0.1*(ggml_time_us() - t0)/todo.size();
+            }
+        } else {
+            ns_cpu += (ggml_time_us() - t0)*1000;
+        }
     }
 
     void work(int ith) {
@@ -380,8 +408,8 @@ struct llama_hot::impl {
         }
     }
 
-    part * get_part(int il, int n_tok) {
-        auto & p = parts[{ il, n_tok }];
+    part * get_part(int il, int n_tok, bool balanced = false) {
+        auto & p = parts[{ balanced ? -1 - il : il, n_tok }];
         if (!p) {
             p = std::make_unique<part>();
             p->self = this;
@@ -389,12 +417,13 @@ struct llama_hot::impl {
             p->n_tok = n_tok;
             ggml_hot_call & c = p->call;
             c = {};
+            c.no_call = balanced;
             c.fn = serve_fn;
             c.user = p.get();
             c.base = ggml_backend_buffer_get_base(region.get());
             c.size = ggml_backend_buffer_get_size(region.get());
-            const size_t n_ids_max = GGML_PAD(n_used*max_tokens*4, 64);
-            const size_t n_x_max   = GGML_PAD(n_embd*max_tokens*4, 64);
+            const size_t n_ids_max = GGML_PAD(n_used*std::max(max_tokens, max_balanced)*4, 64);
+            const size_t n_x_max   = GGML_PAD(n_embd*std::max(max_tokens, max_balanced)*4, 64);
             c.off_ids = 0;
             c.off_w   = n_ids_max;
             c.off_x   = 2*n_ids_max;
@@ -402,6 +431,38 @@ struct llama_hot::impl {
             GGML_ASSERT(c.off_out + n_x_max <= c.size);
         }
         return p.get();
+    }
+
+    // which of the experts selected by a batch go to the device: both sides should finish at the same time
+    void make_plan(layer & l, const int32_t * ids, int n_tok) {
+        std::vector<int> n(n_expert, 0);
+        for (int i = 0; i < n_tok*n_used; ++i) {
+            n[ids[i]]++;
+        }
+        l.plan.assign(n_expert, -1);
+        std::vector<int> cold;
+        int pairs = 0;
+        for (int e = 0; e < n_expert; ++e) {
+            if (n[e] > 0 && l.slots[e] >= 0) {
+                l.plan[e] = e;
+            } else if (n[e] > 0) {
+                cold.push_back(e);
+                pairs += n[e];
+            }
+        }
+        std::sort(cold.begin(), cold.end(), [&](int a, int b) { return n[a] > n[b]; });
+        size_t k = 0;
+        int rest = pairs;
+        while (k < cold.size() && (k + 1)*us_upload < rest*us_pair) {
+            rest -= n[cold[k]];
+            l.plan[cold[k]] = cold[k];
+            k++;
+        }
+        n_bal++;
+        n_bal_up += k;
+        n_bal_host += cold.size() - k;
+        n_bal_pairs += n_tok*n_used;
+        n_bal_pairs_host += rest;
     }
 };
 
@@ -431,6 +492,7 @@ std::unique_ptr<llama_hot> llama_hot::create(const llama_model & model, const st
         }
     }
     p.max_tokens = hot_env("LLAMA_HOT_MAX_TOKENS", 287);
+    p.max_balanced = hot_env("LLAMA_HOT_BALANCE", 0);
     p.layers.resize(model.layers.size());
 
     size_t n_layers = 0;
@@ -534,7 +596,23 @@ std::unique_ptr<llama_hot> llama_hot::create(const llama_model & model, const st
         }
         ggml_backend_tensor_set(l.map, l.slots.data(), 0, ggml_nbytes(l.map));
     }
-    const size_t region = 2*GGML_PAD(p.n_used*p.max_tokens*4, 64) + 2*GGML_PAD(p.n_embd*p.max_tokens*4, 64);
+    if (p.max_balanced > 0) {
+        p.ctx_host.reset(ggml_init(ggml_init_params { ggml_tensor_overhead()*(p.layers.size() + 1), nullptr, true }));
+        for (int il = 0; il < (int) p.layers.size(); ++il) {
+            if (p.layers[il].gate) {
+                p.layers[il].host_map = ggml_new_tensor_2d(p.ctx_host.get(), GGML_TYPE_I32, 1, p.n_expert);
+                ggml_format_name(p.layers[il].host_map, "hot_host_map-%d", il);
+                const auto & l = p.layers[il];
+                // GB/s of a queued copy from pinned memory (finding 32)
+                p.us_upload = (l.gate->nb[2] + l.up->nb[2] + l.down->nb[2])/hot_env("LLAMA_HOT_UPLOAD_MBPS", 18800)*1.0;
+            }
+        }
+        p.buf_host.reset(ggml_backend_alloc_ctx_tensors_from_buft(p.ctx_host.get(), ggml_backend_cpu_buffer_type()));
+        ggml_backend_buffer_set_usage(p.buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_buffer_clear(p.buf_host.get(), 0);
+    }
+    const int n_tok_max = std::max(p.max_tokens, p.max_balanced);
+    const size_t region = 2*GGML_PAD(p.n_used*n_tok_max*4, 64) + 2*GGML_PAD(p.n_embd*n_tok_max*4, 64);
     p.region.reset(ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(ggml_backend_get_device(p.backend)), region));
     if (!p.region) {
         throw std::runtime_error("failed to allocate the host region of the split experts");
@@ -557,6 +635,10 @@ llama_hot::~llama_hot() {
     LLAMA_LOG_WARN("hot: %llu calls, %.1f%% without a miss, %llu ids, %.2f%% hits, %.1f us CPU per call with misses, %llu late (%.1f us)\n", (unsigned long long) p.n_calls,
         100.0*p.n_calls_hit/std::max<uint64_t>(1, p.n_calls), (unsigned long long) p.n_ids, 100.0*(p.n_ids - p.n_miss)/std::max<uint64_t>(1, p.n_ids),
         p.ns_cpu/1e3/std::max<uint64_t>(1, p.n_calls - p.n_calls_hit), (unsigned long long) p.n_late, p.ns_late/1e3/std::max<uint64_t>(1, p.n_late));
+    if (p.n_bal > 0) {
+        LLAMA_LOG_WARN("hot: %llu balanced calls, mean %.1f experts uploaded, %.1f computed by the host (%.1f%% of the uses), %.2f us per use\n", (unsigned long long) p.n_bal,
+            (double) p.n_bal_up/p.n_bal, (double) p.n_bal_host/p.n_bal, 100.0*p.n_bal_pairs_host/p.n_bal_pairs, p.us_pair);
+    }
     if (p.trace) {
         fclose(p.trace);
     }
@@ -630,6 +712,94 @@ int64_t llama_hot::copy_experts(ggml_backend_t backend, const ggml_tensor * w, g
     return n;
 }
 
+bool llama_hot::balanced(const llm_graph_context & g, int32_t il) const {
+    return il >= 0 && il < (int) pimpl->layers.size() && pimpl->layers[il].gate != nullptr && (g.cparams.cb_eval == nullptr || getenv("LLAMA_HOT_CB")) &&
+        (int) g.ubatch.n_tokens > pimpl->max_tokens && (int) g.ubatch.n_tokens <= pimpl->max_balanced && g.loras->empty();
+}
+
+ggml_tensor * llama_hot::build_balanced(const llm_graph_context & g, int32_t il, ggml_tensor * selected, ggml_tensor * x, ggml_tensor * weights) const {
+    auto & l = pimpl->layers[il];
+    // read by the copy callback, before the split of the experts
+    l.t_ids = ggml_cont(g.ctx0, selected);
+    l.t_x   = ggml_is_contiguous(x) ? x : ggml_cont(g.ctx0, x);
+    l.t_w   = weights;
+    ggml_build_forward_expand(g.gf, l.t_ids);
+    ggml_build_forward_expand(g.gf, l.t_x);
+    const int64_t n_tok = selected->ne[1];
+    ggml_tensor * slots = ggml_get_rows(g.ctx0, l.host_map, ggml_reshape_1d(g.ctx0, l.t_ids, pimpl->n_used*n_tok));
+    ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend);
+    g.cb(slots, "ffn_moe_hot_slots", il);
+    ggml_build_forward_expand(g.gf, slots);
+    return ggml_reshape_2d(g.ctx0, slots, pimpl->n_used, n_tok);
+}
+
+ggml_tensor * llama_hot::build_balanced_add(const llm_graph_context & g, int32_t il, ggml_tensor * sum, ggml_tensor * slots) const {
+    // the inputs are arguments, so that they are alive when the callback reads them
+    auto & l = pimpl->layers[il];
+    ggml_tensor * args[] = { slots, l.t_ids, l.t_x, l.t_w };
+    ggml_tensor * res = ggml_custom_inplace(g.ctx0, sum, args, 4, nullptr, 1, const_cast<char *>("ggml_internal_hot_add"));
+    const ggml_hot_call * call = &pimpl->get_part(il, slots->ne[1], true)->call;
+    memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], &call, sizeof(call));
+    ggml_backend_sched_set_tensor_backend(g.sched, res, pimpl->backend);
+    return res;
+}
+
+bool llama_hot::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst) const {
+    impl & p = *pimpl;
+    if (p.max_balanced <= 0) {
+        return false;
+    }
+    // the map comes first, because its reader starts the split
+    for (auto & l : p.layers) {
+        if (l.host_map != src || src == nullptr) {
+            continue;
+        }
+        const int n_tok = l.t_ids->ne[1];
+        const ggml_hot_call & c = p.get_part(&l - p.layers.data(), n_tok, true)->call;
+        uint8_t * base = (uint8_t *) c.base;
+        ggml_backend_tensor_get_async(backend, l.t_ids, base + c.off_ids, 0, ggml_nbytes(l.t_ids));
+        ggml_backend_tensor_get_async(backend, l.t_w,   base + c.off_w,   0, ggml_nbytes(l.t_w));
+        ggml_backend_tensor_get_async(backend, l.t_x,   base + c.off_x,   0, ggml_nbytes(l.t_x));
+        ggml_backend_synchronize(backend);
+        p.make_plan(l, (const int32_t *) (base + c.off_ids), n_tok);
+        memcpy(l.host_map->data, l.plan.data(), ggml_nbytes(l.host_map));
+        ggml_backend_tensor_set_async(backend, dst, l.host_map->data, 0, ggml_nbytes(l.host_map));
+        l.planned = true;
+        return true;
+    }
+    const auto it = p.layer_of.find(src);
+    if (it == p.layer_of.end() || !p.layers[it->second].planned) {
+        return false;
+    }
+    auto & l = p.layers[it->second];
+    const size_t size = src->nb[2];
+    for (int64_t e = 0; e < p.n_expert; ) {
+        if (l.plan[e] < 0) {
+            e++;
+            continue;
+        }
+        int64_t last = e;
+        while (last + 1 < p.n_expert && l.plan[last + 1] >= 0) {
+            last++;
+        }
+        while (e <= last) {
+            int64_t n = copy_experts(backend, src, dst, e, last);
+            if (n == 0) {
+                n = 1;
+                while (e + n <= last && l.slots[e + n] < 0) {
+                    n++;
+                }
+                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + e*size, e*size, n*size);
+            }
+            e += n;
+        }
+    }
+    return true;
+}
+
 void llama_hot::wake() const {
+    for (auto & l : pimpl->layers) {
+        l.planned = false;
+    }
     pimpl->pool->wake();
 }

@@ -3690,6 +3690,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return true;
     }
 
+    if (lctx->hot && lctx->hot->copy(backend, src, dst)) {
+        return true;
+    }
+
     auto & st = lctx->copy_experts;
 
     // the ids must be computed before the split starts, so only the first node of the split is considered

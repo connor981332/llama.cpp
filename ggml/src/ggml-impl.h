@@ -251,6 +251,7 @@ struct ggml_hot_call {
     void * base;     // the host region, in a host buffer of the device
     size_t size;
     size_t off_ids, off_w, off_x, off_out; // bytes
+    bool   no_call;  // the graph has no hot_call: the arguments are already in the region when the graph of the hot_add starts
     // written by the backend in trace mode, ns: host clock at the signal of the device and at the return of fn
     int64_t t_ready, t_done;
 };

@@ -35,6 +35,14 @@ public:
     // for large batches, as llama_moe_cache::copy_experts
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) const;
 
+    // larger batches (LLAMA_HOT_BALANCE=N, up to N tokens): the graph is split before the experts, and the host decides from the selected experts
+    // which of them the device gets (the resident ones and those with many tokens) and which it computes meanwhile
+    bool balanced(const llm_graph_context & g, int32_t il) const;
+    ggml_tensor * build_balanced(const llm_graph_context & g, int32_t il, ggml_tensor * selected, ggml_tensor * x, ggml_tensor * weights) const;
+    ggml_tensor * build_balanced_add(const llm_graph_context & g, int32_t il, ggml_tensor * sum, ggml_tensor * slots) const;
+    // the copy callback of the scheduler, false if src does not belong to a balanced layer
+    bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst) const;
+
     // wake the threads before a graph
     void wake() const;
 

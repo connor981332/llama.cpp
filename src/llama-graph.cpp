@@ -2634,6 +2634,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         hot_call = hot->build_call(*this, il, selected_experts, cur, weights);
         ggml_build_forward_expand(gf, hot_call);
     }
+    ggml_tensor * hot_slots = nullptr;
+    if (hot != nullptr && moe_cache == nullptr && hot->balanced(*this, il) && type_op == LLM_FFN_SILU && gate_exps && up_exps && !gate_up_exps &&
+        !up_exps_b && !gate_exps_b && !down_exps_b && !weight_before_ffn && !post_exp_norm && n_tokens > 0) {
+        hot_slots = hot->build_balanced(*this, il, selected_experts, cur, weights);
+    }
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -2796,7 +2801,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     };
 
     ggml_tensor * experts = cache.slots == nullptr ?
-        build_experts(cur, selected_experts, hot_call, true) :
+        build_experts(cur, selected_experts, hot_slots ? hot_slots : hot_call, hot_slots == nullptr) :
         moe_cache->build_experts(*this, cache, cur, selected_experts,
                 [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
                     return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
@@ -2862,6 +2867,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     if (hot_call != nullptr) {
         moe_out = hot->build_add(*this, moe_out, hot_call);
+    } else if (hot_slots != nullptr) {
+        moe_out = hot->build_balanced_add(*this, il, moe_out, hot_slots);
     }
 
     cb(moe_out, "ffn_moe_out", il);

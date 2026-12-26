@@ -9949,14 +9949,16 @@ static void ggml_vk_hot_thread(vk_device device, vk_hot_service * hot) {
             calls.swap(hot->queue);
         }
         for (auto & [call, ev] : calls) {
-            uint32_t spins = 0;
-            while (device->device.getEventStatus(ev->ready) != vk::Result::eEventSet) {
-                YIELD();
-                if ((++spins & 0xfff) == 0 && (device->device_lost || hot->stop)) {
-                    return;
+            if (!call->no_call) {
+                uint32_t spins = 0;
+                while (device->device.getEventStatus(ev->ready) != vk::Result::eEventSet) {
+                    YIELD();
+                    if ((++spins & 0xfff) == 0 && (device->device_lost || hot->stop)) {
+                        return;
+                    }
                 }
+                device->device.resetEvent(ev->ready);
             }
-            device->device.resetEvent(ev->ready);
             call->t_ready = ggml_vk_hot_now();
             call->fn(call->user);
             std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -9996,10 +9998,11 @@ static void ggml_vk_hot_begin(ggml_backend_vk_context * ctx, const ggml_cgraph *
     }
     std::vector<std::pair<ggml_hot_call *, vk_hot_events *>> calls;
     for (int i = 0; i < cgraph->n_nodes; i++) {
-        if (cgraph->nodes[i]->op == GGML_OP_CUSTOM && ggml_vk_is_hot_op(cgraph->nodes[i], "ggml_internal_hot_call")) {
+        if (cgraph->nodes[i]->op == GGML_OP_CUSTOM && (ggml_vk_is_hot_op(cgraph->nodes[i], "ggml_internal_hot_call") ||
+                (ggml_vk_is_hot_op(cgraph->nodes[i], "ggml_internal_hot_add") && ggml_get_hot_call(cgraph->nodes[i])->no_call))) {
             ggml_hot_call * call = ggml_get_hot_call(cgraph->nodes[i]);
             vk_hot_events & ev = ggml_vk_hot_get_events(ctx, call);
-            if (vk_hot_trace && ev.n++ > 0) {
+            if (vk_hot_trace && !call->no_call && ev.n++ > 0) {
                 // the previous run of this call: the caller waited for it to read its output
                 uint64_t ts[4];
                 if (ctx->device->device.getQueryPoolResults(ev.queries, 0, 4, sizeof(ts), ts, 8, vk::QueryResultFlagBits::e64) == vk::Result::eSuccess) {
@@ -10097,13 +10100,13 @@ static void ggml_vk_hot_op(ggml_backend_vk_context * ctx, vk_context & subctx, g
     }
 
     // the caller has put a barrier before this op, because it reads the sum in place
-    if (vk_hot_trace) {
+    if (vk_hot_trace && !call->no_call) {
         buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ev.queries, 1);
     }
-    if (!vk_hot_serial) {
+    if (!vk_hot_serial || call->no_call) {
         ggml_vk_hot_wait(subctx, ev);
     }
-    if (vk_hot_trace) {
+    if (vk_hot_trace && !call->no_call) {
         buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ev.queries, 2);
     }
     const uint32_t n = ggml_nelements(dst);
@@ -10111,7 +10114,7 @@ static void ggml_vk_hot_op(ggml_backend_vk_context * ctx, vk_context & subctx, g
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { ggml_vk_tensor_subbuffer(ctx, dst), region },
         vk_op_hot_add_push_constants{ n, (uint32_t) (call->off_out/4) }, { n, 1, 1 });
-    if (vk_hot_trace) {
+    if (vk_hot_trace && !call->no_call) {
         buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ev.queries, 3);
     }
 }
