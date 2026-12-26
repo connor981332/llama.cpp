@@ -178,7 +178,10 @@ struct llama_hot::impl {
     int max_balanced = 0;
     ggml_context_ptr ctx_host;
     ggml_backend_buffer_ptr buf_host;
-    double us_pair = 11.0, us_upload = 0; // cost of an expert for one token on the host, and of the upload of an expert
+    // cost of an expert for one token on the host, and of the upload of an expert. Constants, not measured while running: the device and the host round
+    // differently, so a placement that depends on timing makes the output differ from run to run
+    double us_pair = 14.0, us_upload = 0;
+    uint64_t us_bal = 0;
     uint64_t n_bal = 0, n_bal_up = 0, n_bal_host = 0, n_bal_pairs = 0, n_bal_pairs_host = 0;
     std::unique_ptr<hot_pool> pool;
     bool pinned = false;
@@ -332,9 +335,7 @@ struct llama_hot::impl {
         quantize_x = tx->from_float;
         pool->run([](void * a, int ith) { ((impl *) a)->work(ith); }, this);
         if (p.call.no_call) {
-            if (todo.size() >= 64) {
-                us_pair = 0.9*us_pair + 0.1*(ggml_time_us() - t0)/todo.size();
-            }
+            us_bal += ggml_time_us() - t0;
         } else {
             ns_cpu += (ggml_time_us() - t0)*1000;
         }
@@ -493,6 +494,7 @@ std::unique_ptr<llama_hot> llama_hot::create(const llama_model & model, const st
     }
     p.max_tokens = hot_env("LLAMA_HOT_MAX_TOKENS", 287);
     p.max_balanced = hot_env("LLAMA_HOT_BALANCE", 0);
+    p.us_pair = hot_env("LLAMA_HOT_USE_NS", 14000)/1000.0;
     p.layers.resize(model.layers.size());
 
     size_t n_layers = 0;
@@ -637,7 +639,7 @@ llama_hot::~llama_hot() {
         p.ns_cpu/1e3/std::max<uint64_t>(1, p.n_calls - p.n_calls_hit), (unsigned long long) p.n_late, p.ns_late/1e3/std::max<uint64_t>(1, p.n_late));
     if (p.n_bal > 0) {
         LLAMA_LOG_WARN("hot: %llu balanced calls, mean %.1f experts uploaded, %.1f computed by the host (%.1f%% of the uses), %.2f us per use\n", (unsigned long long) p.n_bal,
-            (double) p.n_bal_up/p.n_bal, (double) p.n_bal_host/p.n_bal, 100.0*p.n_bal_pairs_host/p.n_bal_pairs, p.us_pair);
+            (double) p.n_bal_up/p.n_bal, (double) p.n_bal_host/p.n_bal, 100.0*p.n_bal_pairs_host/p.n_bal_pairs, (double) p.us_bal/std::max<uint64_t>(1, p.n_bal_pairs_host));
     }
     if (p.trace) {
         fclose(p.trace);
